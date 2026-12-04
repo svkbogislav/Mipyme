@@ -12387,7 +12387,8 @@ async function _mpCargarHistorial() {
     if (activeBusinessId !== perfil || state !== estado) return; // cambió de perfil mientras tanto
     if (!r || !r.ok) {
       console.error('Mercado Pago (historial):', r && r.error);
-      if (r && r.pendiente) cfg.pendienteHistorial = r.pendiente; else delete cfg.pendienteHistorial;
+      if (r && r.pendiente) { cfg.pendienteHistorial = r.pendiente; _mpReintentarLuego(() => (_mpCfg().pendienteHistorial ? _mpCargarHistorial() : null)); }
+      else delete cfg.pendienteHistorial;
       saveState();
       return;
     }
@@ -12409,6 +12410,19 @@ async function _mpCargarHistorial() {
   }
 }
 let _mpSyncEnCurso = false;
+// Un informe que Mercado Pago todavía está generando se vuelve a pedir solo
+// unos minutos después, mientras la app siga abierta en el mismo perfil.
+// Pocas veces por sesión: si no llega, queda para la próxima sincronización.
+let _mpReintentos = 0, _mpReintentoMs = 4 * 60000;
+function _mpReintentarLuego(fn) {
+  if (_mpReintentos >= 4) return;
+  _mpReintentos++;
+  const perfil = activeBusinessId, estado = state;
+  setTimeout(() => {
+    if (activeBusinessId !== perfil || state !== estado) return;
+    try { Promise.resolve(fn()).catch(e => console.error(e)); } catch (e) { console.error(e); }
+  }, _mpReintentoMs);
+}
 // silencioso=false: abre la revisión (paso 2 del modal de cartola).
 // silencioso=true: aplica solo (auto al abrir la app), en un lote retirable.
 async function sincronizarMercadoPago(silencioso, opts) {
@@ -12440,7 +12454,11 @@ async function sincronizarMercadoPago(silencioso, opts) {
       cfg.ultimo = { at: ahoraISO, ok: false, error: (r && r.error) || 'No pude leer Mercado Pago', detalle: (r && r.detalle) || '' };
       // Informe que MP aún genera: se recuerda para retomarlo en el próximo intento.
       if (r && r.pendiente) cfg.pendienteInforme = r.pendiente;
-      if (silencioso) { cfg.lastAutoSync = ahoraISO; saveState(); return { error: true, pendiente: !!(r && r.pendiente) }; }
+      if (silencioso) {
+        cfg.lastAutoSync = ahoraISO; saveState();
+        if (r && r.pendiente) _mpReintentarLuego(() => (_mpCfg().pendienteInforme ? sincronizarMercadoPago(true, opts) : null));
+        return { error: true, pendiente: !!(r && r.pendiente) };
+      }
       saveState();
       const msg = cfg.ultimo.error;
       if (!sinAviso) toast(msg, 'error');
@@ -13503,7 +13521,8 @@ async function _mpLeerLiberaciones(r, cuentaId, av) {
     if (activeBusinessId !== perfil || state !== estado) return; // cambió de perfil mientras tanto
     if (!x || !x.ok) {
       console.error('Mercado Pago (liberaciones):', x && x.error);
-      if (x && x.pendiente) cfg.pendienteLiberaciones = x.pendiente; else delete cfg.pendienteLiberaciones;
+      if (x && x.pendiente) { cfg.pendienteLiberaciones = x.pendiente; _mpReintentarLuego(() => (_mpCfg().pendienteLiberaciones ? _mpLeerLiberaciones(r, cuentaId, av) : null)); }
+      else delete cfg.pendienteLiberaciones;
       saveState();
       return;
     }
