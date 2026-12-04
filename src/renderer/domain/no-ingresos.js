@@ -160,6 +160,15 @@
     // En bancos el tipo de ingreso lo elige el usuario: si dijo que es sueldo
     // u otro ingreso, se le cree. (En Mercado Pago lo sugiere la app.)
     const ingresoElegido = (v) => v.origen !== 'mercadopago' && !!v.tipo_ingreso && v.tipo_ingreso !== 'transferencia';
+    // Un abono con el nombre del usuario que viene de la institución de una
+    // cuenta "de otra entidad" (p. ej. la cuenta de su negocio, que también
+    // está a su nombre) no es un traspaso entre cuentas suyas: es plata que
+    // le llega del negocio y sigue siendo ingreso. Solo si esa institución no
+    // es además el banco de una cuenta propia (ahí no se puede distinguir).
+    const normInst = (t) => String(t || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^A-Z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+    const instPropias = new Set(cuentas.filter(c => !c.otra_entidad && c.banco).map(c => normInst(c.banco)));
+    const instEntidad = cuentas.filter(c => c.otra_entidad && c.banco).map(c => normInst(c.banco)).filter(i => i.length >= 3 && !instPropias.has(i));
+    const desdeEntidad = (texto) => { if (!instEntidad.length) return false; const t = ` ${normInst(texto)} `; return instEntidad.some(i => t.includes(` ${i} `)); };
 
     // 0) Un traspaso "desde otra cuenta tuya" cuya otra punta ahora sí está
     //    en la app (se conectó esa cuenta o se cargó su historial).
@@ -181,7 +190,7 @@
     //    cuenta conectada: vienen de otra cuenta suya. No son ingreso.
     state.ventasManuales.slice().forEach(v => {
       if (intocable(v) || !(n(v.monto) > 0) || v.origen === 'mercadopago' || v.entidad_id || ingresoElegido(v)) return;
-      if (!esReal(v.account_id) || !esPropio(glosa(v))) return;
+      if (!esReal(v.account_id) || !esPropio(glosa(v)) || desdeEntidad(glosa(v))) return;
       const t = traspaso({ fecha: v.fecha, monto: v.monto, cuenta_origen: EXTERNA, cuenta_destino: v.account_id, nota: glosa(v) || 'Desde otra cuenta tuya', auto: 'externa' });
       repuntar('venta', v.id, 'transferencia', t.id);
       quitarVenta(v.id);
@@ -320,7 +329,7 @@
         const v = state.ventasManuales.filter(x => !intocable(x) && n(x.monto) > 0 && x.origen !== 'mercadopago' && !x.entidad_id && !ingresoElegido(x)
           && x.account_id && x.account_id !== mpId && esReal(x.account_id) && Math.abs(n(x.monto) - n(g.monto)) <= 1
           && diasEntre(g.fecha, x.fecha) >= -RETIRO_ANTES && diasEntre(g.fecha, x.fecha) <= RETIRO_DESPUES - 1
-          && (sinGlosa(glosa(x)) || RE_MP.test(glosa(x)) || esPropio(glosa(x))))
+          && (sinGlosa(glosa(x)) || RE_MP.test(glosa(x)) || (esPropio(glosa(x)) && !RE_OTRA_INST.test(glosa(x)))))
           .sort((a, b) => Math.abs(diasEntre(g.fecha, a.fecha)) - Math.abs(diasEntre(g.fecha, b.fecha)))[0];
         if (!v) {
           // …o el abono ya estaba como traspaso "desde otra cuenta tuya".

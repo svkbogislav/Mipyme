@@ -370,6 +370,19 @@
     if (mp.token && mp.cuenta && mp.cuenta.nombre && !hayEntidad && !mp.destinoRetiros && !mp.todoPersonal) {
       datos.push({ clave: 'negocio', titulo: `¿Parte de lo que entra a Mercado Pago es de tu emprendimiento?`, detalle: `Tu Mercado Pago está a nombre de ${mp.cuenta.nombre}. Si esa plata pasa a una cuenta del negocio, créala como "de otra entidad" y deja de contarse como ingreso tuyo.`, afecta: true });
     }
+    // Ya hay una cuenta "de otra entidad", pero nadie dijo a dónde va lo que
+    // sale de Mercado Pago y no llega a un banco conectado: hoy cuenta como
+    // gasto del usuario. Solo él sabe si es plata del negocio.
+    const retirosSinDestino = (st.gastos || []).filter(g => g && g.retiro_mp && !g.no_reclasificar && (g.categoria === 'Por clasificar' || !g.categoria));
+    if (mp.token && hayEntidad && !mp.destinoRetiros && !mp.todoPersonal && !mp.retirosSonGasto && retirosSinDestino.length) {
+      const ents = cuentas.filter(c => c.otra_entidad);
+      const totalRet = retirosSinDestino.reduce((a, g) => a + n(g.monto), 0);
+      const k = retirosSinDestino.length;
+      datos.push({ clave: 'retirosNegocio', cantidad: k, monto: totalRet,
+        titulo: '¿Lo que sacas de Mercado Pago y no llega a tus bancos es de tu negocio?',
+        detalle: `${k === 1 ? 'Es 1 transferencia' : `Son ${k} transferencias`} por ${pesos(totalRet)} que hoy ${k === 1 ? 'cuenta' : 'cuentan'} como gasto tuyo. Si ${k === 1 ? 'va' : 'van'} a ${ents.length === 1 ? ents[0].nombre : 'la cuenta de tu negocio'}, elígelo y ${k === 1 ? 'pasa' : 'pasan'} a ser plata del negocio: ni ingreso ni gasto tuyo.`,
+        afecta: true });
+    }
     descuadradas.forEach(c => datos.push({ clave: 'saldo', cuentaId: c.id, tipo: c.tipo, titulo: `El saldo de ${c.nombre} no calza`, detalle: `La app calcula ${Math.round(c.saldo).toLocaleString('es-CL')} pesos bajo cero. Escribe el saldo real y queda exacto.`, afecta: true }));
     deudas.filter(x => !(x.cuota > 0) && x.cuotaDetectada).forEach(x => datos.push({ clave: 'cuota', deudaId: x.id, monto: x.cuotaDetectada, dia: x.diaDetectado, titulo: `Asigna la cuota de ${x.acreedor}`, detalle: `En tus movimientos se repite un pago de ${Math.round(x.cuotaDetectada).toLocaleString('es-CL')} pesos cerca del día ${x.diaDetectado}.`, afecta: true }));
     // Un crédito con saldo y sin cuota (ni registrada ni detectada): no entra en los pagos fijos.

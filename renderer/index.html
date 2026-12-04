@@ -5544,6 +5544,7 @@ function renderSaludFinanciera() {
       case 'prestamo': return `<button class="btn sm" onclick="${go('deudas')}">Mis deudas</button>`;
       case 'cuotaFalta': return `<button class="btn sm" onclick="_planPonerCuota('${x.deudaId}')">Poner cuota</button>`;
       case 'saldoTarjeta': return `<button class="btn sm" onclick="_planEditarTarjeta('${x.cuentaId}', 'saldoTarjeta')">Actualizar</button>`;
+      case 'retirosNegocio': return `<button class="btn sm" onclick="_planVerDestinoRetiros()">Elegir</button> <button class="btn ghost sm" onclick="_planRetirosSonGasto()">Son gastos míos</button>`;
       default: return '';
     }
   };
@@ -5765,6 +5766,25 @@ function _planTodoPersonal() {
   mp.todoPersonal = true;
   saveState();
   toast('Listo: cuento todo lo que entra a Mercado Pago como ingreso tuyo', 'success');
+  renderSaludFinanciera();
+}
+// Lleva a elegir a dónde va lo que sale de Mercado Pago y no llega a un banco.
+function _planVerDestinoRetiros() {
+  irAConfiguracion('conexiones');
+  setTimeout(() => {
+    const box = document.getElementById('mpDestinoBox');
+    if (!box) return;
+    const det = box.closest('details'); if (det) det.open = true;
+    box.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const sel = box.querySelector('select'); if (sel) sel.focus();
+  }, 350);
+}
+function _planRetirosSonGasto() {
+  const mp = state.config.mercadopago;
+  if (!mp) return;
+  mp.retirosSonGasto = true;
+  saveState();
+  toast('Listo: los cuento como gasto tuyo. Clasifícalos en Gastos para saber en qué se van', 'success');
   renderSaludFinanciera();
 }
 function _planCrearCuentaNegocio() {
@@ -13802,7 +13822,10 @@ function _mpRetirosAEntidad(entidadId, diasMin) {
   const mpId = _mpCfg().appCuentaId;
   if (!ent || !mpId) return 0;
   const h = new Date();
-  const hoy = `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, '0')}-${String(h.getDate()).padStart(2, '0')}`;
+  let hoy = `${h.getFullYear()}-${String(h.getMonth() + 1).padStart(2, '0')}-${String(h.getDate()).padStart(2, '0')}`;
+  // Los días sin aparecer se cuentan hasta el último día con datos de los
+  // bancos: si están atrasados, un retiro reciente todavía puede estar ahí.
+  try { const b = _bancosEstado(); if (b && b.hay && b.frescoHasta && b.frescoHasta < hoy) hoy = b.frescoHasta; } catch (e) { console.error(e); }
   let n = 0;
   _transferencias().filter(t => t.cuenta_origen === mpId && t.cuenta_destino === MP_TRANSITO).slice().forEach(t => {
     if (diasMin && _diasEntre(t.fecha, hoy) < diasMin) return;
@@ -13880,11 +13903,14 @@ function _mpDestinoRetirosHtml(cfg) {
   const ents = _otrasEntidades();
   if (!enCamino.length && !ents.length) return '';
   const tot = enCamino.reduce((a, t) => a + Number(t.monto || 0), 0);
+  // Los que ya se dieron por gasto porque nunca llegaron a un banco (y nadie clasificó).
+  const comoGasto = (state.gastos || []).filter(g => g.retiro_mp && !g.no_reclasificar && g.account_id === mpId && (g.categoria === 'Por clasificar' || !g.categoria));
+  const totGasto = comoGasto.reduce((a, g) => a + Number(g.monto || 0), 0);
   const opts = `<option value="">Siguen esperando su abono en tus bancos</option>` + ents.map(e => `<option value="${escapeHtml(e.id)}" ${cfg.destinoRetiros === e.id ? 'selected' : ''}>Van a ${escapeHtml(e.nombre)} (tu negocio)</option>`).join('');
   return `<div style="margin-top:12px">
     <label>Retiros de Mercado Pago que no llegan a tus bancos</label>
     ${ents.length ? `<select style="max-width:360px" onchange="_mpSetDestinoRetiros(this.value)">${opts}</select>` : ''}
-    <div style="font-size:11px; color:var(--text-muted); margin-top:4px">${enCamino.length ? `Hoy hay <strong>${enCamino.length}</strong> esperando (${clp(tot)}). ` : ''}${ents.length ? 'Con una opción elegida, los que llevan más de 7 días sin aparecer en tus bancos se cuentan como plata del negocio: no son ingreso ni gasto tuyo.' : 'Si van a la cuenta de tu negocio (por ejemplo Tenpo), créala en Cuentas y marca "Es de otra entidad"; después elígela aquí.'}</div>
+    <div style="font-size:11px; color:var(--text-muted); margin-top:4px">${enCamino.length ? `Hoy hay <strong>${enCamino.length}</strong> esperando (${clp(tot)}). ` : ''}${comoGasto.length ? `${comoGasto.length === 1 ? 'Otro nunca llegó y cuenta' : `Otros <strong>${comoGasto.length}</strong> nunca llegaron y cuentan`} como gasto por clasificar (${clp(totGasto)}). ` : ''}${ents.length ? 'Con una opción elegida, los que llevan más de 7 días sin aparecer en tus bancos se cuentan como plata del negocio: no son ingreso ni gasto tuyo.' : 'Si van a la cuenta de tu negocio (por ejemplo Tenpo), créala en Cuentas y marca "Es de otra entidad"; después elígela aquí.'}</div>
   </div>`;
 }
 // ─── Cuotas de crédito en la revisión de cartola ───
