@@ -9862,6 +9862,7 @@ function resetearTodo() {
   if (!activeBusinessId) { toast('Sin negocio activo', 'error'); return; }
   localStorage.removeItem(lsKey());
   localStorage.removeItem(shopifyKey());
+  localStorage.removeItem(`${lsKey()}__antes_historial`); // la copia previa al historial también es de este perfil
   state = JSON.parse(JSON.stringify(defaultState));
   shopify = { orders: [], updated_at: null, source: null };
   // Re-bootstrap para que vuelvan los datos incrustados como base limpia
@@ -11038,6 +11039,7 @@ function eliminarBusiness() {
   // Borrar las keys de ese business
   localStorage.removeItem(`dp_finanzas_v1__${id}`);
   localStorage.removeItem(`dp_shopify_v1__${id}`);
+  localStorage.removeItem(`dp_finanzas_v1__${id}__antes_historial`);
   businesses = businesses.filter(x => x.id !== id);
   saveBusinesses();
   // Si era el activo, switch al primero
@@ -11914,11 +11916,21 @@ async function sincronizarFintocTodo(silencioso, opts) {
   // cierra la app, cambia el perfil o algo falla), la próxima la termina
   // contra la misma foto y compensa también lo que ya había entrado.
   let corteHist = null, libroAntes = null;
+  // Copia del perfil tal como estaba antes de esa carga única (misma idea que
+  // el respaldo de datos corruptos de Storage). Se guarda 30 días.
+  const claveCopia = `${lsKey()}__antes_historial`;
+  try {
+    const hecho = state.config._fintocHistorialV1;
+    if (hecho && Date.now() - new Date(hecho).getTime() > 30 * 86400000) localStorage.removeItem(claveCopia);
+  } catch (e) { console.error(e); }
   if (historial) {
     try {
       const pend = state.config._fintocHistorialPend;
       if (pend && pend.corte && pend.antes && typeof pend.antes === 'object') { corteHist = pend.corte; libroAntes = pend.antes; }
       else {
+        // Solo la primera vez (si un banco falló y la carga se repite, vale la
+        // copia original). Si no cabe, se sigue sin copia.
+        try { if (!localStorage.getItem(claveCopia)) localStorage.setItem(claveCopia, JSON.stringify(state)); } catch (e) { console.error('Copia previa al historial:', e); }
         corteHist = cfg.links.reduce((min, l) => (l.cuentas || []).reduce((m, c) => { const d = _desdeFintoc(c.lastSync); return (!m || d < m) ? d : m; }, min), null);
         libroAntes = _libroAntesDe(corteHist);
         if (corteHist) state.config._fintocHistorialPend = { corte: corteHist, antes: libroAntes };
