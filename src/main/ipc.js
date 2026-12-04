@@ -56,6 +56,7 @@ function register({ getMainWindow }) {
 
   // === Fintoc: bancos conectados (secret key + link_token por banco) ===
   ipcMain.handle('fintoc:test',      async (_e, creds) => fintocApi.test(creds));
+  ipcMain.handle('fintoc:link',      async (_e, args)  => fintocApi.link(args));
   ipcMain.handle('fintoc:accounts',  async (_e, args)  => fintocApi.accounts(args));
   ipcMain.handle('fintoc:movements', async (_e, args)  => fintocApi.movements(args));
 
@@ -66,6 +67,8 @@ function register({ getMainWindow }) {
     try { diagDir = require('electron').app.getPath('userData'); } catch (e) { diagDir = null; }
     return mercadopagoApi.sync(Object.assign({}, args || {}, { diagDir }));
   });
+  // Informe de Liberaciones: dinero disponible tras cada movimiento (para el saldo real).
+  ipcMain.handle('mp:saldoReal', async (_e, args) => mercadopagoApi.saldoReal(args));
   // Informe de retiros (activities_withdraw): a qué cuenta bancaria fue cada retiro.
   ipcMain.handle('mp:retiros', async (_e, args) => {
     let diagDir = null;

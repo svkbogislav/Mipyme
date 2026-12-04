@@ -17,15 +17,23 @@
 //   4. GET /v1/account/settlement_report/:file_name → CSV (separador ';').
 // Auth: header `Authorization: Bearer <access token>`.
 //
+// Saldo real: la API de saldo no está disponible para todas las cuentas. El
+// módulo saldo-real.js lo reconstruye con las filas de este informe más el
+// informe de "Liberaciones" (/v1/account/release_report, mismo flujo de
+// generar → listar → descargar), que trae el dinero disponible después de
+// cada movimiento. La configuración del informe de Liberaciones es del
+// usuario: acá solo se generan y leen informes, nunca se modifica.
+//
 // Credenciales: NUNCA hardcodeadas. El access token lo pega el usuario en
 // Configuración y se guarda por perfil en el renderer (mismo patrón que
 // Fintoc, Meta, Google y LibreDTE). Nada se loguea.
 
-const https = require('node:https');
+const { pedir } = require('./red');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const MpRetiros = require('../renderer/domain/mp-retiros');
+const SaldoReal = require('../renderer/domain/saldo-real');
 
 const HOST = 'api.mercadopago.com';
 
@@ -46,39 +54,38 @@ const COLUMNAS_OPCIONALES = ['BUSINESS_UNIT', 'SUB_UNIT', 'SEGMENT_DETAIL', 'OPE
 let _opcionalesRechazadas = false;
 
 function request(method, path, token, body, { timeout = 30000, accept } = {}) {
-  return new Promise((resolve, reject) => {
-    const data = body != null ? JSON.stringify(body) : null;
-    const req = https.request({
-      hostname: HOST,
-      path,
-      method,
-      timeout,
-      headers: {
-        'Authorization': 'Bearer ' + String(token || '').trim(),
-        'Accept': accept || 'application/json, text/csv;q=0.9, */*;q=0.5',
-        'User-Agent': 'Mipyme/1.0 (+electron)',
-        ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        const buffer = Buffer.concat(chunks);
-        const raw = buffer.toString('utf8');
-        let json = null;
-        try { json = raw ? JSON.parse(raw) : null; } catch (e) { json = null; }
-        resolve({ status: res.statusCode || 0, headers: res.headers || {}, json, raw, buffer });
-      });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('Timeout')));
-    if (data) req.write(data);
-    req.end();
+  const data = body != null ? JSON.stringify(body) : null;
+  return pedir({
+    hostname: HOST,
+    path,
+    method,
+    timeout,
+    headers: {
+      'Authorization': 'Bearer ' + String(token || '').trim(),
+      'Accept': accept || 'application/json, text/csv;q=0.9, */*;q=0.5',
+      'User-Agent': 'Mipyme/1.0 (+electron)',
+      ...(data ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) } : {}),
+    },
+  }, data).then(({ status, headers, buffer }) => {
+    const raw = buffer.toString('utf8');
+    let json = null;
+    try { json = raw ? JSON.parse(raw) : null; } catch (e) { json = null; }
+    return { status, headers, json, raw, buffer };
   });
 }
 
 const ok2xx = (r) => r.status >= 200 && r.status < 300;
 const dormir = (ms) => new Promise(r => setTimeout(r, ms));
+// Una lectura (GET) se puede repetir sin riesgo: ante un corte de red
+// momentáneo se reintenta en vez de botar toda la sincronización.
+async function leer(path, token, opts, intentos = 3) {
+  let ultimo = null;
+  for (let i = 0; i < intentos; i++) {
+    try { return await request('GET', path, token, null, opts); }
+    catch (e) { ultimo = e; if (i < intentos - 1) await dormir(1500 * (i + 1)); }
+  }
+  throw ultimo;
+}
 
 // Detalle técnico corto de la respuesta de MP (no sensible).
 function detalleMP(r) {
@@ -185,14 +192,18 @@ async function asegurarConfig(token) {
 }
 
 // ---------- Generar + esperar + descargar ----------
-async function listar(token) {
-  const r = await request('GET', '/v1/account/settlement_report/list', token);
+const BASE_TRANSACCIONES = '/v1/account/settlement_report';
+const BASE_LIBERACIONES = '/v1/account/release_report';
+async function listar(token, base = BASE_TRANSACCIONES) {
+  const r = await leer(`${base}/list`, token);
   if (!ok2xx(r)) return { ok: false, r };
   return { ok: true, lista: Array.isArray(r.json) ? r.json : [] };
 }
 
 // Máximo de días por informe (la doc dice 60; margen por el huso GMT-4).
 const MAX_DIAS_INFORME = 55;
+// El de Liberaciones admite menos de 90 días por informe.
+const MAX_DIAS_LIBERACIONES = 85;
 
 // Parte [since, until] en tramos consecutivos de hasta maxDias días.
 function ventanas(since, until, maxDias) {
@@ -231,8 +242,20 @@ function cercaDia(iso, ymd) {
   if (isNaN(a) || isNaN(b)) return String(iso).slice(0, 10) === ymd;
   return Math.abs(a - b) <= 36 * 3600000;
 }
+// Instante (ms) en que se creó un informe. La lista de "Liberaciones" trae
+// la hora UTC rotulada como −04:00: leída tal cual queda 4 horas en el
+// futuro y un informe viejo parecería recién hecho. Ante la duda vale la
+// lectura más antigua de las dos (el rótulo tal cual / la hora como UTC).
+function _creadoMs(x) {
+  const s = String((x && x.date_created) || '');
+  const t = new Date(s).getTime();
+  if (isNaN(t)) return NaN;
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?)/.exec(s);
+  const u = m ? Date.parse(m[1] + 'Z') : NaN;
+  return isNaN(u) ? t : Math.min(t, u);
+}
 function _edadMin(x, ahora) {
-  const t = new Date(x && x.date_created || 0).getTime();
+  const t = _creadoMs(x);
   return isNaN(t) ? Infinity : (ahora - t) / 60000;
 }
 // Elige, de la lista de informes de la cuenta, uno ya generado que sirva
@@ -263,15 +286,17 @@ function _resumenLista(lista) {
 
 const ESPERA_MAX_MS = 5 * 60000;
 
-async function generarYDescargar(token, since, until, pendiente) {
+// base = informe a pedir (Todas las transacciones o Liberaciones: mismo flujo).
+// Devuelve además `fin`: el instante (ms) hasta el que llega el informe usado.
+async function generarYDescargar(token, since, until, pendiente, base = BASE_TRANSACCIONES) {
   const begin = `${since}T00:00:00Z`;
   // MP rechaza un end_date en el futuro: si el tramo llega a hoy, se corta ahora.
   const ahora = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   let end = `${until}T23:59:59Z`;
   if (end > ahora) end = ahora;
-  if (begin >= end) return { ok: true, csv: '', file_name: '' };
+  if (begin >= end) return { ok: true, csv: '', file_name: '', fin: Date.parse(begin) };
   const diag = {};
-  const antes = await listar(token);
+  const antes = await listar(token, base);
   const lista0 = antes.ok ? antes.lista : [];
   const idsAntes = new Set(lista0.map(x => String(x.id || x.file_name)));
 
@@ -284,7 +309,7 @@ async function generarYDescargar(token, since, until, pendiente) {
     const pend = elegirPendiente(lista0, since, until, pendiente);
     if (pend) { reportId = pend.id; diag.retomado = pend.id; }
     else {
-      const c = await request('POST', '/v1/account/settlement_report', token, { begin_date: begin, end_date: end });
+      const c = await request('POST', base, token, { begin_date: begin, end_date: end });
       diag.creacion = { status: c.status, id: c.json && c.json.id, estado: c.json && c.json.status };
       if (c.status === 203) return { ok: false, error: 'Mercado Pago no pudo generar el informe para esas fechas. Intenta de nuevo en unos minutos.', detalle: detalleMP(c), diag };
       if (c.status === 400) return { ok: false, error: `Mercado Pago rechazó el informe del ${since} al ${until}. Intenta de nuevo en un minuto.`, status: 400, detalle: detalleMP(c), diag };
@@ -296,7 +321,9 @@ async function generarYDescargar(token, since, until, pendiente) {
     const t0 = Date.now();
     while (Date.now() - t0 < ESPERA_MAX_MS) {
       await dormir(5000);
-      const l = await listar(token);
+      let l;
+      // Si la red falla un momento, se sigue esperando el mismo informe.
+      try { l = await listar(token, base); } catch (e) { continue; }
       if (!l.ok) continue;
       const porId = reportId ? l.lista.find(x => x && x.file_name && String(x.id) === String(reportId)) : null;
       if (porId) { archivo = porId; break; }
@@ -306,7 +333,8 @@ async function generarYDescargar(token, since, until, pendiente) {
     }
   }
   if (!archivo) {
-    const l = await listar(token);
+    let l = { ok: false };
+    try { l = await listar(token, base); } catch (e) { l = { ok: false }; }
     diag.lista = _resumenLista(l.ok ? l.lista : []);
     return {
       ok: false,
@@ -316,9 +344,14 @@ async function generarYDescargar(token, since, until, pendiente) {
     };
   }
 
-  const d = await request('GET', `/v1/account/settlement_report/${encodeURIComponent(archivo.file_name)}`, token, null, { timeout: 60000 });
+  const d = await leer(`${base}/${encodeURIComponent(archivo.file_name)}`, token, { timeout: 60000 });
   if (!ok2xx(d)) return { ok: false, error: 'No pude descargar el informe: ' + mensajeError(d), detalle: detalleMP(d), diag };
-  return { ok: true, csv: d.raw || '', file_name: archivo.file_name, diag };
+  // Un informe trae datos hasta el momento en que se generó: uno
+  // reutilizado no llega hasta ahora.
+  const finArchivo = Date.parse(archivo.end_date || '');
+  const creado = _creadoMs(archivo);
+  const fin = Math.min(Date.parse(end), isFinite(finArchivo) ? finArchivo : Infinity, isFinite(creado) ? creado : Infinity, Date.now());
+  return { ok: true, csv: d.raw || '', file_name: archivo.file_name, diag, fin };
 }
 
 // ---------- CSV ----------
@@ -381,12 +414,14 @@ const TIPOS = {
   PAYOUTS:           { label: 'Retiro a banco',         signo: -1, retiro: true }, // así viene en Chile (plural)
   WITHDRAWAL:        { label: 'Retiro a banco',         signo: -1, retiro: true },
   WITHDRAWAL_CANCEL: { label: 'Retiro cancelado',       signo: +1, retiro: true },
+  CREDIT:            { label: 'Préstamo de Mercado Pago', signo: +1 },
 };
 
 // ¿Qué es esta plata que entró? 'pago' = alguien te pagó por algo (link,
 // QR, Point, checkout: una venta de tus emprendimientos). 'transferencia' =
-// alguien te envió plata a tu cuenta MP (no es una venta). 'otro' = cashback,
-// retiro cancelado, etc. Para lo que sale, null.
+// alguien te envió plata a tu cuenta MP (no es una venta). 'prestamo' = un
+// crédito de Mercado Pago abonado en la cuenta (plata que se debe, no un
+// ingreso). 'otro' = cashback, retiro cancelado, etc. Para lo que sale, null.
 const RE_TRANSFERENCIA = /transfer|env[ií]o de dinero|dinero recibido|ingreso de dinero|money[ _-]?(in|transfer|send)|send[ _-]?money|\bp2p\b|\bcvu\b|account[ _-]?fund|dep[oó]sito/i;
 // MP manda "null" como texto en varias columnas.
 const vacio = (v) => { const s = String(v === undefined || v === null ? '' : v).trim(); return !s || s.toLowerCase() === 'null'; };
@@ -400,6 +435,7 @@ function esRendimiento(r, tipo, neto) {
 }
 function clasificar(r, tipo, def, neto) {
   if (neto <= 0) return null;
+  if (tipo === 'CREDIT') return 'prestamo';
   if (tipo === 'CASHBACK' || tipo === 'WITHDRAWAL_CANCEL') return 'otro';
   if (tipo === 'REFUND') return 'otro'; // devolución que recibiste por una compra
   if (esRendimiento(r, tipo, neto)) return 'rendimiento';
@@ -451,6 +487,7 @@ function normalizar(rows, { incluirRetiros = false } = {}) {
     if (clase === 'transferencia' && tipo === 'SETTLEMENT') label = 'Transferencia recibida';
     else if (clase === 'rendimiento') label = 'Rendimiento del saldo';
     else if (tipo === 'REFUND') label = monto > 0 ? 'Devolución recibida' : 'Devolución a cliente';
+    else if (tipo === 'CREDIT' && monto < 0) label = 'Pago de préstamo de Mercado Pago';
     else if (tipo === 'SETTLEMENT' && monto < 0) label = /transport/i.test(seg) ? 'Recarga transporte público' : 'Pago con saldo de Mercado Pago';
     const partes = [label];
     if (detalle && String(detalle).trim().toLowerCase() !== label.toLowerCase()) partes.push(String(detalle).slice(0, 120));
@@ -463,7 +500,7 @@ function normalizar(rows, { incluirRetiros = false } = {}) {
       fecha,
       tipo,
       tipoLabel: label,
-      clase,                 // 'pago' | 'transferencia' | 'rendimiento' | 'otro' | null (sale plata)
+      clase,                 // 'pago' | 'transferencia' | 'rendimiento' | 'prestamo' | 'otro' | null (sale plata)
       retiro: !!def.retiro,  // retiro a tu banco (no es gasto: es traspaso)
       detalle: String(detalle).slice(0, 120),
       canal: String(canal).slice(0, 60),
@@ -476,6 +513,8 @@ function normalizar(rows, { incluirRetiros = false } = {}) {
       metodoTipo: r.PAYMENT_METHOD_TYPE || '',
       source_id: r.SOURCE_ID || '',
       external_reference: r.EXTERNAL_REFERENCE || '',
+      segmento: seg.trim().toLowerCase(),
+      unidad: vacio(r.BUSINESS_UNIT) ? '' : String(r.BUSINESS_UNIT).trim().toLowerCase(),
     });
   }
   return out;
@@ -546,12 +585,16 @@ async function sync(args) {
     const rowsTodas = [];
     const csvs = [];
     let file_name = '';
+    // Para el saldo real: qué período cubren las filas leídas.
+    const saldoIni = Date.parse(`${since}T00:00:00Z`);
+    let saldoFin = saldoIni;
     const pendiente = args && args.pendiente && typeof args.pendiente === 'object' ? args.pendiente : null;
     for (const t of tramos) {
       const pend = pendiente && pendiente.since === t.since && pendiente.until === t.until ? pendiente : null;
       const g = await generarYDescargar(token, t.since, t.until, pend);
       if (!g.ok) { diag.tramos.push({ since: t.since, until: t.until, error: g.error || 'falló', detalle: g.diag || null }); return fin(g); }
       if (g.file_name) file_name = g.file_name;
+      if (isFinite(g.fin) && g.fin > saldoFin) saldoFin = g.fin;
       const { headers, rows } = parseCSV(g.csv);
       diag.tramos.push({ since: t.since, until: t.until, file_name: g.file_name || '', bytes: (g.csv || '').length, filas: rows.length, headers: headers.slice(0, 40), tipos: contar(rows, 'TRANSACTION_TYPE'), metodos: contar(rows, 'PAYMENT_METHOD_TYPE'), detalle: g.diag || null });
       // Para el CSV de diagnóstico, el encabezado va una sola vez.
@@ -561,14 +604,77 @@ async function sync(args) {
       if (faltan.length) return fin({ ok: false, error: 'El informe no trae las columnas esperadas.', detalle: 'Encabezados: ' + headers.slice(0, 12).join(', '), _csv: csvs.join('\n') });
       rowsTodas.push(...rows);
     }
-    if (!rowsTodas.length) { const saldoMP = await saldo(token); return fin({ ok: true, movements: [], file_name, vacio: true, since, until, informes: tramos.length, saldoMP, _csv: csvs.join('\n') }); }
+    if (!rowsTodas.length) { const saldoMP = await saldo(token); return fin({ ok: true, movements: [], file_name, vacio: true, since, until, informes: tramos.length, saldoMP, saldoFilas: [], saldoIni, saldoFin, _csv: csvs.join('\n') }); }
     const movements = normalizar(rowsTodas, { incluirRetiros: !!(args && args.incluirRetiros) })
       .filter(m => m.fecha >= since && m.fecha <= until);
     const saldoMP = await saldo(token);
     diag.saldo = saldoMP.ok ? { total: saldoMP.total, disponible: saldoMP.disponible, a_liberar: saldoMP.a_liberar } : { error: saldoMP.error || null, status: saldoMP.status || null };
-    return fin({ ok: true, movements, file_name, filas: rowsTodas.length, since, until, informes: tramos.length, saldoMP, _csv: csvs.join('\n') });
+    // Todas las filas (también los retiros y lo que normalizar descarta):
+    // la suma de sus netos es cuánto cambió el total de la cuenta.
+    const saldoFilas = _filasSaldo(rowsTodas);
+    return fin({ ok: true, movements, file_name, filas: rowsTodas.length, since, until, informes: tramos.length, saldoMP, saldoFilas, saldoIni, saldoFin, _csv: csvs.join('\n') });
   } catch (e) {
     return fin({ ok: false, error: 'No pude conectar con Mercado Pago: ' + (e.message || 'error de red') });
+  }
+}
+
+// ---------- Saldo real (informe de Liberaciones) ----------
+// Filas compactas del informe de transacciones, sin repetidos (los tramos
+// pueden solaparse).
+function _filasSaldo(rows) {
+  const vistas = new Set();
+  return SaldoReal.compactarTransacciones(rows).filter(f => { if (vistas.has(f.k)) return false; vistas.add(f.k); return true; });
+}
+// args = { token, since (YYYY-MM-DD), until?, conTransacciones?, pendiente? }
+// Lee el informe de Liberaciones del período y lo devuelve compacto (`rel`),
+// listo para SaldoReal.avanzar. Con conTransacciones lee además "Todas las
+// transacciones" del mismo período (`set`), para el primer cálculo.
+// iniSet / finSet = instantes (ms) que cubre lo leído; finRel = hasta
+// cuándo llega el informe de Liberaciones (puede ser anterior a finSet).
+// Si Mercado Pago sigue generando un informe devuelve { ok:false, pendiente }
+// (con pendiente.informe = 'liberaciones' | 'transacciones'): pasándolo de
+// vuelta en el siguiente intento se retoma ese informe sin pedir otro.
+async function saldoReal(args) {
+  const token = limpiarToken(args && args.token);
+  const v = validarToken(token); if (v) return { ok: false, error: v };
+  const hoy = new Date().toISOString().slice(0, 10);
+  const since = String((args && args.since) || '').slice(0, 10) || new Date(Date.now() - (MAX_DIAS_LIBERACIONES - 1) * 86400000).toISOString().slice(0, 10);
+  const until = String((args && args.until) || '').slice(0, 10) || hoy;
+  const pendiente = args && args.pendiente && typeof args.pendiente === 'object' ? args.pendiente : null;
+  const pendDe = (informe, t) => (pendiente && pendiente.informe === informe && pendiente.since === t.since && pendiente.until === t.until) ? pendiente : null;
+  const falla = (g, informe) => ({ ok: false, error: g.error || 'No pude leer Mercado Pago', status: g.status || null, detalle: g.detalle || null, pendiente: g.pendiente ? Object.assign({ informe }, g.pendiente) : null });
+  try {
+    let rel = null;
+    const iniSet = Date.parse(`${since}T00:00:00Z`);
+    let finRel = iniSet;
+    for (const t of ventanas(since, until, MAX_DIAS_LIBERACIONES)) {
+      const g = await generarYDescargar(token, t.since, t.until, pendDe('liberaciones', t), BASE_LIBERACIONES);
+      if (!g.ok) return falla(g, 'liberaciones');
+      if (isFinite(g.fin) && g.fin > finRel) finRel = g.fin;
+      const { headers, rows } = parseCSV(g.csv);
+      if (!headers.length) continue;
+      // Sin la columna del saldo el informe no sirve para esto.
+      if (!headers.includes('BALANCE_AMOUNT') || !headers.includes('RECORD_TYPE')) return { ok: false, sinSaldo: true, error: 'El informe de liberaciones no trae el saldo disponible.' };
+      rel = SaldoReal.unirLiberaciones(rel, SaldoReal.compactarLiberaciones(rows));
+    }
+    const out = { ok: true, rel, since, until, iniSet, finSet: finRel, finRel };
+    if (args && args.conTransacciones) {
+      const cfg = await asegurarConfig(token);
+      if (!cfg.ok) return { ok: false, error: cfg.error || 'No pude leer Mercado Pago', detalle: cfg.detalle || null };
+      const rowsTodas = [];
+      let finSet = iniSet;
+      for (const t of ventanas(since, until, MAX_DIAS_INFORME)) {
+        const g = await generarYDescargar(token, t.since, t.until, pendDe('transacciones', t));
+        if (!g.ok) return falla(g, 'transacciones');
+        if (isFinite(g.fin) && g.fin > finSet) finSet = g.fin;
+        rowsTodas.push(...parseCSV(g.csv).rows);
+      }
+      out.set = _filasSaldo(rowsTodas);
+      out.finSet = finSet;
+    }
+    return out;
+  } catch (e) {
+    return { ok: false, error: 'No pude conectar con Mercado Pago: ' + (e.message || 'error de red') };
   }
 }
 
@@ -724,23 +830,15 @@ function extraerCSVDescarga(buffer, headers) {
 // GET a una URL absoluta (archivo que MP deja en otro host). El token va
 // solo si el host es el de la API.
 function descargarUrl(url, token) {
-  return new Promise((resolve, reject) => {
-    let u; try { u = new URL(url); } catch (e) { return reject(new Error('URL inválida')); }
-    const req = https.request({
-      hostname: u.hostname, path: u.pathname + u.search, method: 'GET', timeout: 60000,
-      headers: {
-        'Accept': 'text/csv, application/zip, */*;q=0.5', 'User-Agent': 'Mipyme/1.0 (+electron)',
-        ...(u.hostname === HOST ? { 'Authorization': 'Bearer ' + token } : {}),
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => { const buffer = Buffer.concat(chunks); resolve({ status: res.statusCode || 0, headers: res.headers || {}, buffer, raw: buffer.toString('utf8'), json: null }); });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('Timeout')));
-    req.end();
-  });
+  let u;
+  try { u = new URL(url); } catch (e) { return Promise.reject(new Error('URL inválida')); }
+  return pedir({
+    hostname: u.hostname, path: u.pathname + u.search, method: 'GET', timeout: 60000,
+    headers: {
+      'Accept': 'text/csv, application/zip, */*;q=0.5', 'User-Agent': 'Mipyme/1.0 (+electron)',
+      ...(u.hostname === HOST ? { 'Authorization': 'Bearer ' + token } : {}),
+    },
+  }).then(({ status, headers, buffer }) => ({ status, headers, buffer, raw: buffer.toString('utf8'), json: null }));
 }
 async function _esperarInformeRetiros(token, uid, diag) {
   const t0 = Date.now();
@@ -908,4 +1006,4 @@ async function retiros(args) {
   }
 }
 
-module.exports = { test, sync, saldo, retiros, parseCSV, normalizar, normalizarRetiros, clasificar, num, limpiarToken, ventanas, MAX_DIAS_INFORME, cercaDia, elegirListo, elegirPendiente, elegirInformeRetiros, leerZip, extraerCSVDescarga, RETIROS_COLUMNAS };
+module.exports = { test, sync, saldo, saldoReal, retiros, parseCSV, normalizar, normalizarRetiros, clasificar, num, limpiarToken, ventanas, MAX_DIAS_INFORME, MAX_DIAS_LIBERACIONES, cercaDia, elegirListo, elegirPendiente, creadoMs: _creadoMs, elegirInformeRetiros, leerZip, extraerCSVDescarga, RETIROS_COLUMNAS };

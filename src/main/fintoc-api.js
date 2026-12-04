@@ -14,40 +14,37 @@
 //
 // Endpoints (docs.fintoc.com):
 //   GET /v1/links                              → prueba la secret key
-//   GET /v1/accounts?link_token=…              → cuentas del Link
+//   GET /v1/links/{link_token}                 → estado del Link: refresh_status
+//        (idle | refreshing | partially_refreshing | interrupted) y
+//        last_time_refreshed. "interrupted" = el banco dejó de actualizarse y
+//        hay que reconectar el Link en Fintoc.
+//   GET /v1/accounts?link_token=…              → cuentas del Link (refreshed_at
+//        dice de cuándo es el saldo de cada una)
 //   GET /v1/accounts/{id}/movements?link_token=…&since=YYYY-MM-DD&per_page=300&page=N
 //        amount: entero en pesos, NEGATIVO para cargos (salidas).
 //        post_date: fecha en que el banco consolidó. Paginación: header Link rel="next".
 // Auth: header `Authorization: <secret key>` (sin "Bearer").
 
-const https = require('node:https');
+const { pedir } = require('./red');
 
 const HOST = 'api.fintoc.com';
 
 function getJSON(path, secretKey, { timeout = 20000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname: HOST,
-      path,
-      method: 'GET',
-      timeout,
-      headers: {
-        'Authorization': String(secretKey || '').trim(),
-        'Accept': 'application/json',
-        'User-Agent': 'Mipyme/1.0 (+electron)',
-      },
-    }, (res) => {
-      let data = '';
-      res.on('data', c => { data += c; });
-      res.on('end', () => {
-        let json = null;
-        try { json = data ? JSON.parse(data) : null; } catch (e) { json = null; }
-        resolve({ status: res.statusCode || 0, headers: res.headers || {}, json, raw: data });
-      });
-    });
-    req.on('error', reject);
-    req.on('timeout', () => req.destroy(new Error('Timeout')));
-    req.end();
+  return pedir({
+    hostname: HOST,
+    path,
+    method: 'GET',
+    timeout,
+    headers: {
+      'Authorization': String(secretKey || '').trim(),
+      'Accept': 'application/json',
+      'User-Agent': 'Mipyme/1.0 (+electron)',
+    },
+  }).then(({ status, headers, buffer }) => {
+    const raw = buffer.toString('utf8');
+    let json = null;
+    try { json = raw ? JSON.parse(raw) : null; } catch (e) { json = null; }
+    return { status, headers, json, raw };
   });
 }
 
@@ -134,6 +131,32 @@ async function test(creds) {
       base.detalleLink = detalleFintoc(a.status, a.json, a.raw);
     }
     return base;
+  } catch (e) {
+    return { ok: false, error: 'No pude conectar con Fintoc: ' + (e.message || 'error de red') };
+  }
+}
+
+// Estado de un Link: ¿el banco se sigue actualizando? Fintoc deja de leer un
+// banco cuando cambia la clave, vence la autorización o el banco pide
+// reconectar: el Link sigue "activo" y sus cuentas siguen respondiendo, pero
+// con el saldo y los movimientos del último día que sí pudo leer. Sin esto
+// la app mostraría como de hoy un saldo de hace semanas.
+async function link(args) {
+  const sk = limpiarKey(args && args.sk), linkToken = limpiarKey(args && args.linkToken);
+  const v = validarSK(sk); if (v) return { ok: false, error: v };
+  if (!linkToken) return { ok: false, error: 'Falta el link_token.' };
+  try {
+    const r = await getJSON(`/v1/links/${encodeURIComponent(linkToken)}`, sk);
+    if (r.status < 200 || r.status >= 300) return { ok: false, error: mensajeError(r.status, r.json), status: r.status, detalle: detalleFintoc(r.status, r.json, r.raw) };
+    const j = (r.json && typeof r.json === 'object') ? r.json : {};
+    return {
+      ok: true,
+      status: j.status || '',
+      active: j.active !== false,
+      refresh_status: j.refresh_status || '',
+      last_time_refreshed: j.last_time_refreshed || null,
+      institution: (j.institution && j.institution.name) || '',
+    };
   } catch (e) {
     return { ok: false, error: 'No pude conectar con Fintoc: ' + (e.message || 'error de red') };
   }
@@ -244,4 +267,4 @@ async function movements(args) {
   }
 }
 
-module.exports = { test, accounts, movements, normalizarMovimiento };
+module.exports = { test, link, accounts, movements, normalizarMovimiento };

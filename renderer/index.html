@@ -1160,6 +1160,7 @@
       </div>
 
       <!-- ====== Dashboard widgets — todos hijos directos del grid, reordenables vía Personalizar ====== -->
+      <div id="bancosAvisoDash"></div>
       <div id="dashboardWidgets" class="dash-widgets">
 
       <!-- Checklist de inicio: aparece después del wizard hasta que el usuario
@@ -2700,6 +2701,7 @@
         </div>
       </div>
 
+      <div id="bancosAvisoCuentas"></div>
       <div class="kpi-grid">
         <div class="kpi"><div class="kpi-label">Saldo total (cuentas que suman)</div><div class="kpi-value" id="cuentasTotal">$0</div><div class="kpi-delta" id="cuentasTotalSub" style="color:var(--text-muted)"></div></div>
         <div class="kpi"><div class="kpi-label">Cuentas activas</div><div class="kpi-value" id="cuentasCantidad">0</div></div>
@@ -3692,6 +3694,7 @@
     <div style="font-size:11px; color:var(--text-muted); padding:8px 10px; background:var(--surface-2); border-radius:8px">
       ⓘ La transferencia <strong>no</strong> es un ingreso ni un gasto: solo mueve plata entre tus cuentas. Por eso no aparece en P&amp;L ni en presupuesto.
     </div>
+    <div id="trfCorregir" style="display:none; font-size:12px; color:var(--text-muted); padding:8px 10px; background:var(--surface-2); border-radius:8px; margin-top:8px"></div>
     <div class="modal-actions">
       <button class="btn danger" id="trfBtnEliminar" style="margin-right:auto; display:none" onclick="eliminarTransferencia()">Eliminar</button>
       <button class="btn" onclick="cerrarModalTransferencia()">Cancelar</button>
@@ -4647,6 +4650,8 @@
 <script src="../node_modules/xlsx/dist/xlsx.full.min.js"></script>
 <script src="../src/renderer/domain/categorizador.js"></script>
 <script src="../src/renderer/domain/mp-retiros.js"></script>
+<script src="../src/renderer/domain/saldo-real.js"></script>
+<script src="../src/renderer/domain/no-ingresos.js"></script>
 <script src="../src/renderer/domain/cargos-regulares.js"></script>
 <script src="../src/renderer/domain/plan-financiero.js"></script>
 <script src="../src/renderer/domain/dte-xml.js"></script>
@@ -5288,11 +5293,15 @@ function ingresosDelPeriodo(periodo) {
   return { monto, count };
 }
 
-function gastosPorMes() {
+// soloGasto=true (perfil personal): deja fuera las categorías que no son
+// gasto, como los traspasos a tus otras cuentas. El flujo de caja no lo usa:
+// ahí toda salida baja la plata de las cuentas.
+function gastosPorMes(soloGasto) {
   const map = {};
   state.gastos.forEach(g => {
     const ym = ymOf(g.fecha);
     if (!ym) return;
+    if (soloGasto && _catNoGasto(g.categoria)) return;
     map[ym] = (map[ym] || 0) + Number(g.monto || 0);
   });
   return map;
@@ -5363,11 +5372,15 @@ function filtroPeriodo(fecha, periodo) {
    DASHBOARD
    ================================================================= */
 function renderDashboard() {
+  renderBancosAviso();
   poblarPeriodo();
   const periodo = document.getElementById('periodSelector').value || nuevoMesActualYM();
 
   const { monto: ingresos, count: numPedidos } = ingresosDelPeriodo(periodo);
-  const gastos = state.gastos.filter(g => filtroPeriodo(g.fecha, periodo));
+  // Perfil personal: los traspasos a tus otras cuentas no son gasto (igual que
+  // en "Tu salud financiera" y en el gráfico por categoría).
+  const personalKpi = esPerfilPersonal();
+  const gastos = state.gastos.filter(g => filtroPeriodo(g.fecha, periodo) && !(personalKpi && _catNoGasto(g.categoria)));
   const costos = gastos.reduce((s, g) => s + Number(g.monto || 0), 0);
   const neto = ingresos - costos;
   const margen = ingresos > 0 ? neto / ingresos : 0;
@@ -5451,6 +5464,16 @@ function _planNombre(p) {
   return t.charAt(0).toUpperCase() + t.slice(1);
 }
 
+// Préstamos que entraron a una cuenta y cuyo pago no se ve, salvo que ya
+// estén anotados en Mis deudas con ese acreedor.
+function _prestamosSinRegistrar() {
+  if (!window.NoIngresos || !NoIngresos.prestamosPendientes) return [];
+  let lista = [];
+  try { lista = NoIngresos.prestamosPendientes(state) || []; } catch (e) { console.error(e); return []; }
+  const norm = (t) => String(t || '').toUpperCase().replace(/\s+/g, '');
+  const anotados = (state.deudas || []).filter(d => saldoPendienteDeuda(d) > 0).map(d => norm(d.acreedor));
+  return lista.filter(x => !anotados.some(a => a && (a.includes(norm(x.acreedor)) || norm(x.acreedor).includes(a))));
+}
 let _saludUltimo = null;
 function _saludDatos() {
   const pat = (typeof _patrimonioActual === 'function') ? _patrimonioActual() : { neto: 0, activos: 0, pasivos: 0, inversiones: 0 };
@@ -5463,10 +5486,15 @@ function _saludDatos() {
     saldoDeuda: saldoPendienteDeuda,
     proximoPago: Deudas.proximoPago,
     ingresosPorMes: ventasPorMes(),
-    cargos: window.CargosRegulares ? CargosRegulares.detectar(state) : [],
+    cargos: _cargosVigentes(),
     creditoSinCuotaPara: _creditoSinCuotaPara,
     patrimonio: pat,
     snaps: state.config.patrimonioSnaps || [],
+    bancos: _bancosEstado(),
+    noGasto: _catNoGasto,
+    datosDesde: _datosDesde(),
+    prestamosSinRegistrar: _prestamosSinRegistrar(),
+    pareceCredito: _pareceCredito,
   });
   r.pat = pat;
   r.metas = (typeof _metas === 'function') ? _metas() : [];
@@ -5512,6 +5540,10 @@ function renderSaludFinanciera() {
       case 'credito': case 'tasaDeuda': return `<button class="btn sm" onclick="${go('deudas')}">Mis deudas</button>`;
       case 'cupo': case 'tasaTarjeta': return `<button class="btn sm" onclick="_planEditarTarjeta('${x.cuentaId}', '${x.clave}')">${x.clave === 'cupo' ? 'Poner cupo' : 'Poner interés'}</button>`;
       case 'clasificar': return `<button class="btn sm" onclick="${go('gastos')}">Clasificar</button>`;
+      case 'saldoMinimo': return `<button class="btn sm" onclick="_planAjustarSaldo('${x.cuentaId}')">Escribir total</button>`;
+      case 'prestamo': return `<button class="btn sm" onclick="${go('deudas')}">Mis deudas</button>`;
+      case 'cuotaFalta': return `<button class="btn sm" onclick="_planPonerCuota('${x.deudaId}')">Poner cuota</button>`;
+      case 'saldoTarjeta': return `<button class="btn sm" onclick="_planEditarTarjeta('${x.cuentaId}', 'saldoTarjeta')">Actualizar</button>`;
       default: return '';
     }
   };
@@ -5520,14 +5552,26 @@ function renderSaludFinanciera() {
       <div style="font-size:11px; color:var(--text-muted); line-height:1.4">${escapeHtml(x.detalle)}</div></div>
       <div style="flex-shrink:0; white-space:nowrap">${datosBtn(x)}</div></div>`;
   const verTodos = !!(state.config.dashboard && state.config.dashboard.saludDatosTodos);
-  const datosVis = verTodos ? d.datos : d.datos.slice(0, 3);
+  // Los bancos atrasados se dicen en la línea de "lo primero ahora" (y en el
+  // aviso de arriba, que explica cómo reconectar): no se repiten en la lista.
+  const dz = d.desactualizado;
+  const fechaDz = dz ? PlanFinanciero.fechaCorta(dz.desde, d.hoy) : '';
+  const datosLista = d.datos.filter(x => x.clave !== 'bancos');
+  const datosVis = verTodos ? datosLista : datosLista.slice(0, 3);
+  let focoHtml = '';
+  if (dz) {
+    const varios = dz.bancos.length !== 1;
+    focoHtml = `<div style="font-size:13px; color:var(--text-muted); margin-top:4px; line-height:1.45">Lo primero ahora: <strong style="color:var(--text)">reconectar ${varios ? (dz.todos ? 'tus bancos' : escapeHtml(_listaY(dz.bancos))) : escapeHtml(dz.bancos[0])}</strong>. No se actualiza${varios ? 'n' : ''} desde el ${escapeHtml(fechaDz)}: lo que pasó después no está en estos números. <a href="#" onclick="_planVerBancos(); return false;" style="color:var(--primary); font-weight:600; white-space:nowrap">Qué hacer</a></div>`;
+  } else if (d.diagnostico.foco) {
+    focoHtml = `<div style="font-size:13px; color:var(--text-muted); margin-top:4px">Lo primero ahora: <strong style="color:var(--text)">${escapeHtml(d.diagnostico.foco.charAt(0).toLowerCase() + d.diagnostico.foco.slice(1))}</strong>.</div>`;
+  }
   document.getElementById('saludDx').innerHTML = `
     <div style="font-size:15px; font-weight:700; color:${semDx.fg}; line-height:1.4">${escapeHtml(d.diagnostico.texto)}</div>
-    ${d.diagnostico.foco ? `<div style="font-size:13px; color:var(--text-muted); margin-top:4px">Lo primero ahora: <strong style="color:var(--text)">${escapeHtml(d.diagnostico.foco.charAt(0).toLowerCase() + d.diagnostico.foco.slice(1))}</strong>.</div>` : ''}
-    ${d.datos.length ? `<div style="margin-top:10px; padding:4px 12px 2px; border-radius:10px; background:var(--surface-2)">
-      <div style="font-size:11px; font-weight:700; color:var(--text-muted); letter-spacing:.3px; padding:6px 0">${d.aprox ? 'NÚMEROS APROXIMADOS: COMPLETA ESTO Y QUEDAN EXACTOS' : 'PARA AFINAR EL DIAGNÓSTICO'}</div>
+    ${focoHtml}
+    ${datosLista.length ? `<div style="margin-top:10px; padding:4px 12px 2px; border-radius:10px; background:var(--surface-2)">
+      <div style="font-size:11px; font-weight:700; color:var(--text-muted); letter-spacing:.3px; padding:6px 0">${datosLista.some(x => x.afecta) ? 'NÚMEROS APROXIMADOS: COMPLETA ESTO Y QUEDAN EXACTOS' : 'PARA AFINAR EL DIAGNÓSTICO'}</div>
       ${datosVis.map(datosFila).join('')}
-      ${d.datos.length > 3 ? `<div style="padding:6px 0; border-top:1px solid var(--border)"><button class="btn ghost sm" onclick="_planVerTodosDatos(${verTodos ? 'false' : 'true'})">${verTodos ? 'Ver menos' : `Ver ${d.datos.length - 3} más`}</button></div>` : ''}
+      ${datosLista.length > 3 ? `<div style="padding:6px 0; border-top:1px solid var(--border)"><button class="btn ghost sm" onclick="_planVerTodosDatos(${verTodos ? 'false' : 'true'})">${verTodos ? 'Ver menos' : `Ver ${datosLista.length - 3} más`}</button></div>` : ''}
     </div>` : ''}`;
 
   // ── Indicadores ──
@@ -5537,13 +5581,16 @@ function renderSaludFinanciera() {
     const r = ind.resultado.r;
     tiles.push({ label: d.resultadoMes >= 0 ? 'Te sobra al mes' : 'Te falta al mes', nivel: ind.resultado.nivel,
       valor: `${d.resultadoMes >= 0 ? '+' : '−'}${_clpCorto(Math.abs(d.resultadoMes))}`,
-      detalle: `${Math.round(Math.abs(r) * 100)}% de lo que te entra · ${d.meses.map(m => `${mesTxt(m.ym)} ${m.resultado >= 0 ? '+' : ''}${_clpCorto(m.resultado)}`).join(' · ')}` });
+      detalle: `${Math.round(Math.abs(r) * 100)}% de lo que te entra · ${d.meses.map(m => `${mesTxt(m.ym)} ${m.resultado >= 0 ? '+' : ''}${_clpCorto(m.resultado)}`).join(' · ')}${(d.mesesExcluidos || []).filter(m => m.motivo === 'bancos').map(m => ` · ${mesTxt(m.ym)} no cuenta (bancos atrasados)`).join('')}` });
   } else tiles.push({ label: 'Te sobra al mes', nivel: 'na', valor: '—', detalle: 'registra tus ingresos' });
   if (ind.colchon.pts != null) {
     const dias = Math.round(d.liquidez.diasColchon);
     tiles.push({ label: 'Colchón', nivel: ind.colchon.nivel,
       valor: d.liquidez.mesesColchon < 1 ? `${dias} día${dias === 1 ? '' : 's'}` : `${d.liquidez.mesesColchon.toFixed(1).replace('.', ',')} meses`,
-      detalle: `${clp(d.liquidez.disponible)} disponibles · gastas ${_clpCorto(d.gastoMes)}/mes` });
+      detalle: `${d.liquidez.minimo ? 'al menos ' : ''}${clp(d.liquidez.disponible)} disponibles · gastas ${_clpCorto(d.gastoMes)}/mes` });
+  } else if (ind.colchon.motivo === 'atrasado') {
+    // Con los bancos atrasados no se sabe cuánta plata hay hoy: no se inventa.
+    tiles.push({ label: 'Colchón', nivel: 'na', valor: '—', detalle: `no sé cuánto tienes hoy: el saldo de tus bancos es del ${fechaDz}` });
   } else tiles.push({ label: 'Colchón', nivel: 'na', valor: '—', detalle: 'registra tus gastos' });
   if (ind.deuda.pts != null) {
     tiles.push({ label: 'Deudas', nivel: ind.deuda.nivel, valor: d.deudaTotal > 0 ? _clpCorto(d.deudaTotal) : 'Sin deudas',
@@ -5556,8 +5603,27 @@ function renderSaludFinanciera() {
       detalle: `debes ${_clpCorto(d.deudaTarjetas)}${sobre ? ` · ${sobre} sobre el cupo` : ''}${d.interesTarjetasMes != null ? ` · ~${_clpCorto(d.interesTarjetasMes)}/mes en intereses` : ''}` });
   }
   const pt = ind.patrimonio;
+  const patPorQue = {
+    atrasado: 'con tus bancos atrasados no lo comparo con el mes pasado',
+    fotoAtrasada: 'el mes pasado tus bancos estaban atrasados: lo comparo desde el próximo mes',
+    saldos: 'ahora leo tu saldo real de Mercado Pago: lo comparo desde el próximo mes',
+    cambio: 'registraste deudas o tarjetas nuevas: lo comparo desde el próximo mes',
+  };
   tiles.push({ label: 'Patrimonio neto', nivel: pt.nivel, valor: _clpCorto(d.pat.neto),
-    detalle: pt.comparable ? `${pt.delta >= 0 ? '+' : '−'}${_clpCorto(Math.abs(pt.delta))} vs el mes pasado` : (pt.motivo === 'cambio' ? 'registraste deudas o tarjetas nuevas: lo comparo desde el próximo mes' : 'punto de partida: lo comparo el próximo mes') });
+    detalle: pt.comparable ? (pt.texto ? pt.texto.charAt(0).toLowerCase() + pt.texto.slice(1) : `${pt.delta >= 0 ? '+' : '−'}${_clpCorto(Math.abs(pt.delta))} vs el mes pasado`) : (patPorQue[pt.motivo] || 'punto de partida: lo comparo el próximo mes') });
+  // Cómo vienen los últimos meses contra los anteriores (solo si cambió de verdad).
+  let tendenciaHtml = '';
+  const td = d.tendencia;
+  if (td) {
+    const pc = (x) => Math.round(Math.abs(x) * 100);
+    const partes = [];
+    if (td.gasto.cambio != null && Math.abs(td.gasto.cambio) >= 0.1) partes.push(`gastas ${pc(td.gasto.cambio)}% ${td.gasto.cambio > 0 ? 'más' : 'menos'}`);
+    if (td.ingreso.cambio != null && Math.abs(td.ingreso.cambio) >= 0.1) partes.push(`te entra ${pc(td.ingreso.cambio)}% ${td.ingreso.cambio > 0 ? 'más' : 'menos'}`);
+    if (partes.length) {
+      const rango = td.meses.length > 1 ? `${mesTxt(td.meses[0])}–${mesTxt(td.meses[td.meses.length - 1])}` : mesTxt(td.meses[0]);
+      tendenciaHtml = `<div style="grid-column:1/-1; font-size:12px; color:var(--text-muted)">Comparado con ${escapeHtml(rango)}: ${escapeHtml(partes.join(' y '))} al mes.</div>`;
+    }
+  }
   document.getElementById('saludIndicadores').innerHTML = tiles.map(i => {
     const sem = _saludSemaforo(i.nivel);
     return `<div style="padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface)">
@@ -5568,12 +5634,17 @@ function renderSaludFinanciera() {
       <div style="font-size:18px; font-weight:700; margin-top:2px; color:${i.nivel === 'na' ? 'var(--text-muted)' : 'var(--text)'}">${escapeHtml(i.valor)}</div>
       <div style="font-size:11px; color:var(--text-muted); margin-top:1px; line-height:1.4">${escapeHtml(i.detalle)}</div>
     </div>`;
-  }).join('');
+  }).join('') + tendenciaHtml;
 
   // ── Qué hacer ahora: hasta 3 acciones, por urgencia ──
   const acc = [];
   if (d.ingresoMes <= 0) acc.push({ nivel: 'warn', titulo: 'Registra lo que te entra cada mes', detalle: 'Sin ingresos no puedo diagnosticar nada. Conecta tus bancos o agrega tus ingresos a mano.', cta: 'Ir a Ingresos', accion: go('ventas') });
-  if (d.minimo < 0) acc.push({ nivel: 'bad', titulo: `Te faltan ${clp(-d.minimo)} para tus pagos${d.fechaMinimo ? ` hacia el ${_fechaCorta(d.fechaMinimo)}` : ''}`, detalle: 'Si no alcanza, paga primero la cuota de tus créditos y el mínimo de las tarjetas: atrasarte suma intereses y multas.', cta: null, accion: null });
+  const enCamino = d.liquidez.enCamino || { n: 0, monto: 0 };
+  if (d.minimo < 0 && dz) {
+    // Con saldos viejos no se afirma que falte plata: se dice con qué dato se calculó.
+    acc.push({ nivel: 'warn', titulo: `Revisa si te alcanza para tus pagos${d.fechaMinimo ? ` hacia el ${_fechaCorta(d.fechaMinimo)}` : ''}`,
+      detalle: `Con el saldo de tus bancos al ${fechaDz} faltarían ${clp(-d.minimo)}${enCamino.monto > 0 ? `, pero después sacaste ${clp(enCamino.monto)} de Mercado Pago que pueden estar en tu banco` : ''}. Si no alcanza, paga primero la cuota de tus créditos y el mínimo de las tarjetas.`, cta: null, accion: null });
+  } else if (d.minimo < 0) acc.push({ nivel: 'bad', titulo: `Te faltan ${clp(-d.minimo)} para tus pagos${d.fechaMinimo ? ` hacia el ${_fechaCorta(d.fechaMinimo)}` : ''}`, detalle: 'Si no alcanza, paga primero la cuota de tus créditos y el mínimo de las tarjetas: atrasarte suma intereses y multas.', cta: null, accion: null });
   if (d.hayAtrasadas) acc.push({ nivel: 'bad', titulo: 'Tienes una cuota atrasada', detalle: 'Pagarla hoy evita intereses de mora y que te reporten.', cta: 'Mis deudas', accion: go('deudas') });
   const t1 = d.ordenTarjetas[0];
   if (t1 && (ind.tarjetas.nivel === 'bad')) {
@@ -5591,7 +5662,7 @@ function renderSaludFinanciera() {
     const falta = Math.max(0, pa.meta - pa.actual);
     const meta = d.metas.find(m => /emergencia|colch/i.test(m.nombre || ''));
     const objetivoFondo = Math.round(d.gastoMes * 3);
-    acc.push({ nivel: 'warn', titulo: `Junta ${clp(falta)} para tu ${pa.clave === 'colchon' ? 'colchón' : 'fondo de emergencia'}`,
+    acc.push({ nivel: 'warn', titulo: dz ? `Junta un ${pa.clave === 'colchon' ? 'colchón' : 'fondo de emergencia'} de ${clp(pa.meta)}` : `Junta ${clp(falta)} para tu ${pa.clave === 'colchon' ? 'colchón' : 'fondo de emergencia'}`,
       detalle: pa.clave === 'colchon' ? 'Apártalo apenas te entre plata, en una cuenta que no uses para el día a día. Es para no volver a la tarjeta ante un imprevisto.' : 'Aporta algo fijo cada mes, apenas te paguen.',
       cta: meta ? 'Ver metas' : 'Crear meta', accion: meta ? go('metas') : `crearMetaFondoEmergencia(${objetivoFondo})` });
   }
@@ -5617,7 +5688,7 @@ function renderSaludFinanciera() {
   const agrupar = d.proximos.length > 8 && chicos.length > 1;
   d.proximos.forEach(p => {
     if (agrupar && chicos.includes(p)) return;
-    filas.push({ fecha: p.fecha, nombre: p.tipo === 'ingreso' ? `Te entra: ${_planNombre(p)}` : _planNombre(p), monto: p.monto, ingreso: p.tipo === 'ingreso', nota: p.tipo === 'ingreso' ? `llega cerca del ${p.diaMes} cada mes` : (p.atrasada ? 'atrasada' : (p.fecha < d.hoy ? 'por estos días' : '')) });
+    filas.push({ fecha: p.fecha, nombre: p.tipo === 'ingreso' ? `Te entra: ${_planNombre(p)}` : _planNombre(p), monto: p.monto, ingreso: p.tipo === 'ingreso', nota: p.tipo === 'ingreso' ? `llega cerca del ${p.diaMes} cada mes` : (p.atrasada ? 'atrasada' : (p.sinConfirmar ? 'no sé si ya la pagaste: tus bancos están atrasados' : (p.fecha < d.hoy ? 'por estos días' : ''))) });
   });
   if (agrupar) filas.push({ fecha: chicos[0].fecha, nombre: `Suscripciones y cargos chicos (${chicos.length})`, monto: chicos.reduce((s, p) => s + p.monto, 0), nota: chicos.map(_planNombre).filter((v, i, a) => a.indexOf(v) === i).slice(0, 3).join(', ') });
   filas.sort((a, b) => a.fecha.localeCompare(b.fecha));
@@ -5625,14 +5696,24 @@ function renderSaludFinanciera() {
     <div style="width:46px; flex-shrink:0; font-size:11px; color:var(--text-muted)">${opts.fecha || ''}</div>
     <div style="flex:1; min-width:0; font-size:12px; ${opts.fuerte ? 'font-weight:700;' : ''}">${izq}</div>
     <div style="font-size:12px; font-weight:${opts.fuerte ? 700 : 600}; white-space:nowrap; color:${opts.color || 'var(--text)'}">${der}</div></div>`;
-  const colorMin = d.minimo < 0 ? 'var(--danger-text)' : 'var(--text)';
+  const colorMin = (d.minimo < 0 && !dz) ? 'var(--danger-text)' : 'var(--text)';
+  // De cuándo es la plata con la que parte la cuenta.
+  const hoyTienes = dz
+    ? `Lo último que sé que tienes<div style="font-size:10px; font-weight:400; color:var(--text-muted)">bancos al ${escapeHtml(fechaDz)}${d.liquidez.minimo ? ' · Mercado Pago: al menos' : ''}</div>`
+    : (d.liquidez.minimo ? 'Hoy tienes al menos' : 'Hoy tienes');
+  const enCaminoTxt = enCamino.monto > 0
+    ? ` ${enCamino.desde ? `Desde el ${escapeHtml(PlanFinanciero.fechaCorta(enCamino.desde, d.hoy))} sacaste` : 'Sacaste'} ${clp(enCamino.monto)} de Mercado Pago que todavía no veo llegar a tus bancos${dz ? ' (están atrasados)' : ''}: no ${enCamino.n === 1 ? 'está sumado' : 'están sumados'} aquí.`
+    : '';
+  const pieProximos = dz
+    ? `Esta cuenta parte del saldo de tus bancos al ${escapeHtml(fechaDz)}: no incluye lo que entró o salió después.${enCaminoTxt} Solo cuento lo que se repite cada mes.`
+    : `${d.minimo < 0 ? `Ojo: hacia el ${_fechaCorta(d.fechaMinimo)} te faltan ${clp(-d.minimo)} antes de que entre plata.` : `Tu punto más bajo: ${clp(d.minimo)}${d.fechaMinimo ? ` el ${_fechaCorta(d.fechaMinimo)}` : ' hoy'}.`}${enCaminoTxt} Solo cuento lo que se repite cada mes: no incluye gastos del día a día.`;
   document.getElementById('saludProximos').innerHTML = `${titulo('PRÓXIMOS 30 DÍAS')}
     <div style="border:1px solid var(--border); border-radius:10px; padding:4px 12px 8px">
-      ${fila('Hoy tienes', clp(d.liquidez.disponible), { fuerte: true, borde: false })}
+      ${fila(hoyTienes, clp(d.liquidez.disponible), { fuerte: true, borde: false })}
       ${filas.length ? filas.map(f => fila(`${escapeHtml(f.nombre)}${f.nota ? `<div style="font-size:10px; color:var(--text-muted)">${escapeHtml(f.nota)}</div>` : ''}`, `${f.monto > 0 ? '+' : '−'}${clp(Math.abs(f.monto))}`, { fecha: _fechaCorta(f.fecha), color: f.ingreso ? 'var(--success-text)' : 'var(--text)' })).join('') : fila('<span style="color:var(--text-muted)">No veo pagos fijos ni ingresos que se repitan en los próximos 30 días.</span>', '')}
       ${d.tarjetasMes > 0 ? fila(`Pago de tarjetas<div style="font-size:10px; color:var(--text-muted)">lo que sueles pagarles al mes</div>`, `−${clp(d.tarjetasMes)}`, { fecha: 'mes' }) : ''}
-      ${fila(d.quedaria >= 0 ? 'Te quedarían' : 'Te faltarían', clp(Math.abs(d.quedaria)), { fuerte: true, color: d.quedaria < 0 ? 'var(--danger-text)' : 'var(--success-text)' })}
-      <div style="font-size:11px; color:${colorMin}; margin-top:6px; line-height:1.45">${d.minimo < 0 ? `Ojo: hacia el ${_fechaCorta(d.fechaMinimo)} te faltan ${clp(-d.minimo)} antes de que entre plata.` : `Tu punto más bajo: ${clp(d.minimo)}${d.fechaMinimo ? ` el ${_fechaCorta(d.fechaMinimo)}` : ' hoy'}.`} Solo cuento lo que se repite cada mes: no incluye gastos del día a día.</div>
+      ${fila(d.quedaria >= 0 ? 'Te quedarían' : 'Te faltarían', clp(Math.abs(d.quedaria)), { fuerte: true, color: dz ? 'var(--text)' : (d.quedaria < 0 ? 'var(--danger-text)' : 'var(--success-text)') })}
+      <div style="font-size:11px; color:${colorMin}; margin-top:6px; line-height:1.45">${pieProximos}</div>
     </div>`;
 
   // ── Tu plan, paso a paso ──
@@ -5718,10 +5799,25 @@ function _planAsignarCuota(deudaId, monto, dia) {
 }
 function _planEditarTarjeta(cuentaId, que) {
   editarCuenta(cuentaId);
+  // "Actualizar lo que debes": guardar confirma el monto aunque no cambie.
+  _cuentaConfirmaSaldo = que === 'saldoTarjeta';
   setTimeout(() => {
-    const el = document.getElementById(que === 'cupo' ? 'cuentaCupo' : 'cuentaTasaMensual');
-    if (el) el.focus();
+    const el = document.getElementById(que === 'cupo' ? 'cuentaCupo' : (que === 'saldoTarjeta' ? 'cuentaSaldo' : 'cuentaTasaMensual'));
+    if (el) { el.focus(); if (que === 'saldoTarjeta' && el.select) el.select(); }
   }, 150);
+}
+// Abre el crédito para escribir su cuota mensual.
+function _planPonerCuota(deudaId) {
+  editarDeuda(deudaId);
+  setTimeout(() => { const el = document.getElementById('deudaCuota'); if (el) el.focus(); }, 150);
+}
+// Lleva al aviso de bancos atrasados (arriba del inicio) con los pasos abiertos.
+function _planVerBancos() {
+  const el = document.getElementById('bancosAvisoDash');
+  const ol = el && el.querySelector('.bancos-aviso-pasos');
+  if (!ol) { irAConfiguracion('conexiones'); return; }
+  ol.style.display = '';
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
 // Crea la meta "Fondo de emergencia" con el objetivo sugerido y abre Metas.
@@ -6555,7 +6651,7 @@ function buildCashFlowChartConfig(labels, dataIn, dataOut, dataProfit, opts = {}
 function abrirMovimientosDia(ymd) {
   if (!ymd) return;
   const cuentas = state.config.cuentas || [];
-  const nombre = (id) => id === '__transito__' ? 'En camino a tu banco' : ((cuentas.find(c => c.id === id) || {}).nombre || '');
+  const nombre = (id) => _nombreCuentaTrf(id);
   const delDia = (f) => String(f || '').slice(0, 10) === ymd;
   const ingresos = (state.ventasManuales || []).filter(v => delDia(v.fecha)).map(v => ({
     id: v.id, monto: Number(v.monto || 0), texto: v.descripcion || v.concepto || v.cliente || 'Ingreso',
@@ -6705,7 +6801,7 @@ function renderChartMensual() {
     meses = periodMeses === 0 ? todosMeses : todosMeses.slice(-periodMeses);
   }
   const ingresos = ventasPorMes();
-  const costos = gastosPorMes();
+  const costos = gastosPorMes(esPerfilPersonal());
   const labels = meses.map(m => {
     const d = new Date(m + '-02');
     return d.toLocaleDateString('es-CL', { month: 'short', year: '2-digit' }).replace('.', '');
@@ -7251,8 +7347,18 @@ function _agruparCuentas(detalles) {
 // "según el banco · hace 2 h" para cuentas conectadas.
 function _saldoBancoNota(c) {
   if ((c.saldo_banco === undefined || c.saldo_banco === null) && c.saldo_estimado) return 'Mínimo estimado · escribe el saldo real en Configuración → Mercado Pago';
+  // Tarjeta registrada a mano: se dice de qué día es lo que se debe.
+  if ((c.saldo_banco === undefined || c.saldo_banco === null) && c.tipo === 'tarjeta' && c.saldo_at && window.SaldoReal) return `Lo que debes, actualizado el ${SaldoReal.fechaCorta(String(c.saldo_at).slice(0, 10), _hoyLocalYMD())}`;
   if (c.saldo_banco === undefined || c.saldo_banco === null) return '';
   const quien = c.saldo_banco_origen === 'mercadopago' ? 'Mercado Pago' : 'el banco';
+  // Mercado Pago no informa las Reservas: mientras no se escriba el total, es un piso.
+  if (c.saldo_banco_origen === 'mercadopago' && c.saldo_minimo) return 'Al menos · escribe el total real en Configuración → Mercado Pago';
+  // El banco puede llevar días sin informar (conexión interrumpida): se dice
+  // de cuándo es el saldo en vez de mostrarlo como recién leído.
+  if (c.saldo_banco_origen !== 'mercadopago' && c.saldo_banco_real_at && window.SaldoReal) {
+    const t = new Date(c.saldo_banco_real_at).getTime();
+    if (isFinite(t) && Date.now() - t > 36 * 3600000) return `Saldo del banco al ${SaldoReal.fechaCorta(_ymdLocal(new Date(t)), _hoyLocalYMD())}`;
+  }
   if (!c.saldo_banco_at) return `Saldo según ${quien}`;
   const min = Math.max(0, Math.round((Date.now() - new Date(c.saldo_banco_at).getTime()) / 60000));
   const hace = min < 60 ? `hace ${min} min` : (min < 48 * 60 ? `hace ${Math.round(min / 60)} h` : `hace ${Math.round(min / 1440)} días`);
@@ -7793,11 +7899,30 @@ function renderGastos() {
 }
 
 // ─── Cargos que se repiten cada mes (suscripciones, cuotas, servicios) ───
+// Hasta qué día hay movimientos de una cuenta: el de su banco si está
+// conectado y atrasado; si no, hoy.
+function _datosHastaCuenta(accountId) {
+  const hoy = _hoyLocalYMD();
+  const f = state.config && state.config.fintoc;
+  if (!accountId || !f || !Array.isArray(f.links)) return hoy;
+  const l = f.links.find(x => (x.cuentas || []).some(c => c.appCuentaId === accountId));
+  if (!l) return hoy;
+  const b = _bancosEstado().bancos.find(x => x.id === l.id);
+  return (b && b.ymd && b.ymd < hoy) ? b.ymd : hoy;
+}
+// Todos los cargos regulares del último año, cada uno con `vigente`.
+function _cargosRegulares() {
+  if (!window.CargosRegulares) return [];
+  const cache = {};
+  return CargosRegulares.detectar(state, { datosHasta: (id) => (cache[id] = cache[id] || _datosHastaCuenta(id)) });
+}
+// Solo los que siguen corriendo (su último cobro es reciente).
+function _cargosVigentes() { return _cargosRegulares().filter(c => c.vigente); }
 let _cargosRegularesCache = [];
 function _renderCargosRegulares() {
   const box = document.getElementById('cargosRegularesCard');
   if (!box || !window.CargosRegulares) return;
-  const lista = CargosRegulares.detectar(state);
+  const lista = _cargosVigentes();
   _cargosRegularesCache = lista;
   if (!lista.length) { box.innerHTML = ''; return; }
   const totalMes = lista.reduce((s, c) => s + c.monto, 0);
@@ -9278,6 +9403,7 @@ async function actualizarTodo() {
       fuentes++;
       _btnActualizarEstado('Bancos…');
       const r = await sincronizarFintocTodo(true, { sinAviso: true });
+      if (r && r.cambioPerfil) return; // cambió de perfil mientras se actualizaba
       if (!r) { fallas++; partes.push('bancos no respondieron'); }
       else if (r.enCurso) partes.push('bancos ya se estaban actualizando');
       else {
@@ -9292,6 +9418,7 @@ async function actualizarTodo() {
       _btnActualizarEstado('Mercado Pago…');
       // La primera sincronización de MP siempre se revisa a mano; después se aplica sola.
       const r = await sincronizarMercadoPago(!!m.lastSync, { sinAviso: true });
+      if (r && r.cambioPerfil) return; // cambió de perfil mientras se actualizaba
       if (!r) { fallas++; partes.push('Mercado Pago no respondió'); }
       else if (r.enCurso) partes.push('Mercado Pago ya se estaba actualizando');
       else if (r.revision) { revision = r.revision; partes.push(`Mercado Pago ${_plural(r.revision, 'movimiento', 'movimientos')} para revisar`); }
@@ -10340,12 +10467,34 @@ function _snapshotPatrimonio(p) {
   const snap = { ym, activos: Math.round(p.activos), pasivos: Math.round(p.pasivos), neto: Math.round(p.neto) };
   // Firma de deudas y tarjetas registradas: si cambia, comparar meses mentiría.
   if (window.PlanFinanciero) { try { snap.firma = PlanFinanciero.firmaPasivos(state, calcularSaldoCuenta, saldoPendienteDeuda); } catch (e) { console.error(e); } }
+  // Con los bancos atrasados la foto sale con saldos viejos: se marca, y no
+  // pisa una foto del mismo mes tomada con los bancos al día.
+  let atrasado = false;
+  try { atrasado = _bancosEstado().atrasados.length > 0; } catch (e) { console.error(e); }
+  if (atrasado) {
+    if (i >= 0 && snaps[i].v === 2 && !snaps[i].atrasado && snaps[i].firma === snap.firma) return;
+    snap.atrasado = true;
+  }
+  snap.v = 2;
   if (i >= 0) snaps[i] = snap; else snaps.push(snap);
   snaps.sort((a, b) => a.ym.localeCompare(b.ym));
   if (snaps.length > 36) state.config.patrimonioSnaps = snaps.slice(-36);
   saveState();
 }
 
+// Por qué el patrimonio de hoy no se puede comparar con una foto anterior
+// ('' = sí se puede). Mismo criterio que el plan financiero.
+function _patNoComparable(prev) {
+  let est = null;
+  try { est = _bancosEstado(); } catch (e) { console.error(e); }
+  if (est && est.atrasados.length) return 'tus bancos están atrasados';
+  if (!prev) return '';
+  if (prev.atrasado) return 'esa foto se tomó con tus bancos atrasados';
+  let firma = null;
+  if (window.PlanFinanciero) { try { firma = PlanFinanciero.firmaPasivos(state, calcularSaldoCuenta, saldoPendienteDeuda); } catch (e) { console.error(e); } }
+  if (prev.firma && firma !== null && prev.firma !== firma) return 'cambiaron tus deudas, tus tarjetas o de dónde se lee un saldo';
+  return '';
+}
 function renderPatrimonio() {
   const p = _patrimonioActual();
   _snapshotPatrimonio(p);
@@ -10358,7 +10507,10 @@ function renderPatrimonio() {
   const snaps = state.config.patrimonioSnaps || [];
   const delta = snaps.length >= 2 ? p.neto - snaps[snaps.length - 2].neto : 0;
   const dEl = document.getElementById('patNetoDelta');
-  if (snaps.length >= 2) {
+  const noComparo = snaps.length >= 2 ? _patNoComparable(snaps[snaps.length - 2]) : '';
+  if (noComparo) {
+    dEl.textContent = `Sin comparar con el mes pasado: ${noComparo}`;
+  } else if (snaps.length >= 2) {
     dEl.innerHTML = delta >= 0
       ? `<span class="up">+${clp(delta)} vs mes pasado</span>`
       : `<span class="down">${clp(delta)} vs mes pasado</span>`;
@@ -10393,7 +10545,7 @@ function renderPatrimonio() {
   const ev = snaps.slice(-12).reverse();
   document.getElementById('patEvolucion').innerHTML = ev.length
     ? `<thead><tr><th>Mes</th><th class="num">Tienes</th><th class="num">Debes</th><th class="num">Patrimonio</th></tr></thead><tbody>${ev.map(s => `
-        <tr><td>${escapeHtml(s.ym)}</td><td class="num num-pos">${clp(s.activos)}</td><td class="num num-neg">${clp(s.pasivos)}</td><td class="num"><strong>${clp(s.neto)}</strong></td></tr>`).join('')}</tbody>`
+        <tr><td>${escapeHtml(s.ym)}${s.atrasado ? ' <span style="font-size:11px; color:var(--text-muted)">· bancos atrasados</span>' : ''}</td><td class="num num-pos">${clp(s.activos)}</td><td class="num num-neg">${clp(s.pasivos)}</td><td class="num"><strong>${clp(s.neto)}</strong></td></tr>`).join('')}</tbody>`
     : `<tbody><tr><td style="padding:14px; color:var(--text-muted)">Aún sin historial.</td></tr></tbody>`;
 }
 
@@ -11418,9 +11570,53 @@ function _fintocAplicarSaldos(l, accounts, at) {
     if (!c) return;
     c.saldo = a.balance;
     if (a.holder_name) c.titular = a.holder_name;
+    // refreshed_at = última vez que Fintoc leyó el banco: de cuándo es el saldo.
+    if (a.refreshed_at) c.refreshed_at = a.refreshed_at;
     const app = (state.config.cuentas || []).find(x => x.id === c.appCuentaId);
-    if (app && app.tipo === 'banco') { app.saldo_banco = Number(a.balance) || 0; app.saldo_banco_at = at; }
+    if (app && app.tipo === 'banco') {
+      app.saldo_banco = Number(a.balance) || 0; app.saldo_banco_at = at;
+      if (a.refreshed_at) app.saldo_banco_real_at = a.refreshed_at; else delete app.saldo_banco_real_at;
+    }
   });
+}
+// ---------- ¿De cuándo son los datos de los bancos? ----------
+// Fintoc puede dejar de actualizar un banco (conexión interrumpida) y seguir
+// entregando el saldo del último día que leyó. Se avisa en vez de mostrarlo
+// como actual. Solo se informa: la app nunca le pide a Fintoc que refresque.
+function _ymdLocal(d) { return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function _bancosEstado() {
+  const vacio = { hay: false, bancos: [], atrasados: [], alDia: true, frescoHasta: null };
+  const f = state.config && state.config.fintoc;
+  if (!window.SaldoReal || !f || !Array.isArray(f.links) || !f.links.length) return vacio;
+  try { return SaldoReal.estadoBancos(f.links, Date.now()); } catch (e) { console.error(e); return vacio; }
+}
+function _listaY(nombres) {
+  return nombres.length <= 1 ? (nombres[0] || '') : `${nombres.slice(0, -1).join(', ')} y ${nombres[nombres.length - 1]}`;
+}
+function _bancosAvisoHtml() {
+  const est = _bancosEstado();
+  if (!est.hay || !est.atrasados.length) return '';
+  const desde = SaldoReal.fechaCorta(est.atrasados.map(b => b.ymd).sort()[0], _hoyLocalYMD());
+  const todos = est.atrasados.length === est.bancos.length;
+  const quien = (todos && est.bancos.length > 1) ? 'Tus bancos no se actualizan'
+    : `${_listaY(est.atrasados.map(b => b.label))} no se actualiza${est.atrasados.length === 1 ? '' : 'n'}`;
+  return `<div style="margin-bottom:14px; padding:10px 12px; background:var(--warning-soft); border:1px solid var(--warning); border-radius:8px; font-size:13px; color:var(--warning-text); line-height:1.45">
+    <strong>${escapeHtml(quien)} desde el ${escapeHtml(desde)}.</strong> Los saldos y movimientos posteriores no están en la app.
+    <a href="#" onclick="_bancosAvisoToggle(this); return false;" style="color:inherit; font-weight:600; white-space:nowrap">Qué hacer</a>
+    <ol class="bancos-aviso-pasos" style="display:none; margin:8px 0 0 18px; padding:0">
+      <li>Entra a tu panel de Fintoc (app.fintoc.com) y revisa tus Links: si alguno pide reconectar, hazlo ahí (te va a pedir la clave del banco). Si tu plan o período de prueba venció, también aparece ahí.</li>
+      <li>Vuelve aquí y sincroniza tus bancos de nuevo.</li>
+    </ol>
+  </div>`;
+}
+function _bancosAvisoToggle(a) {
+  const ol = a && a.parentElement && a.parentElement.querySelector('.bancos-aviso-pasos');
+  if (ol) ol.style.display = ol.style.display === 'none' ? '' : 'none';
+}
+function renderBancosAviso() {
+  let html = '';
+  try { html = _bancosAvisoHtml(); } catch (e) { console.error(e); }
+  ['bancosAvisoDash', 'bancosAvisoCuentas'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = html; });
 }
 function _fintocMapCuenta(linkId, accId, appCuentaId) {
   const cfg = _fintocCfg();
@@ -11443,11 +11639,20 @@ function renderFintocBancos() {
   const cuentasApp = state.config.cuentas || [];
   const opciones = (sel) => cuentasApp.map(c => `<option value="${escapeHtml(c.id)}" ${c.id === sel ? 'selected' : ''}>${escapeHtml(c.nombre)}</option>`).join('');
   const fmtSync = (iso) => iso ? new Date(iso).toLocaleString('es-CL', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : 'nunca';
+  // De cuándo son los datos de cada banco (no de cuándo se sincronizó).
+  const estBancos = _bancosEstado();
+  const estadoDe = (l) => {
+    const b = estBancos.bancos.find(x => x.id === l.id);
+    if (!b || !b.ymd) return '';
+    return b.atrasado
+      ? `<span style="font-size:12px; font-weight:400; color:var(--warning-text)"> · sin actualizarse desde el ${escapeHtml(SaldoReal.fechaCorta(b.ymd, _hoyLocalYMD()))}</span>`
+      : `<span style="font-size:12px; font-weight:400; color:var(--text-muted)"> · al día</span>`;
+  };
 
   const filas = cfg.links.map(l => `
     <div style="border:1px solid var(--border); border-radius:10px; padding:10px 12px; margin-bottom:8px">
       <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap">
-        <strong>🏦 ${escapeHtml(l.label)}</strong>
+        <strong>🏦 ${escapeHtml(l.label)}${estadoDe(l)}</strong>
         <button class="btn sm ghost" style="color:var(--danger)" onclick="quitarLinkFintoc('${escapeHtml(l.id)}')">Quitar</button>
       </div>
       ${l.cuentas.length ? `<table style="width:100%; margin-top:8px; font-size:12px">
@@ -11464,7 +11669,8 @@ function renderFintocBancos() {
 
   const vacio = `<div style="font-size:12px; color:var(--text-muted)">Aún no tienes bancos conectados.</div>`;
   const box = document.getElementById('fintocLinksBox');
-  if (box) box.innerHTML = cfg.links.length ? filas : vacio;
+  if (box) box.innerHTML = cfg.links.length ? (_bancosAvisoHtml() + filas) : vacio;
+  renderBancosAviso();
   const subirCard = document.getElementById('subirFintocCard');
   const subirLista = document.getElementById('subirFintocLista');
   if (subirCard && subirLista) {
@@ -11697,23 +11903,67 @@ async function sincronizarFintocTodo(silencioso, opts) {
   let total = 0, cruzados = 0, creados = 0, porClasificar = 0, cuotas = 0, cambioFechas = false;
   const porBanco = [];
   const errores = [];
+  // Una sola vez, en el perfil personal, se pide todo el historial que Fintoc
+  // tenga (hasta un año), no solo los últimos 90 días: más meses para los
+  // promedios de "Tu salud financiera". Los perfiles de negocio siguen igual.
+  const historial = esPerfilPersonal() && !state.config._fintocHistorialV1;
+  const desdeHistorial = _ymdLocal(new Date(Date.now() - 365 * 86400000));
+  let historialOk = true;
+  // Lo anterior a lo que ya estaba leído es historial: no mueve los saldos de hoy.
+  // La foto de antes se guarda con el estado: si la carga queda a medias (se
+  // cierra la app, cambia el perfil o algo falla), la próxima la termina
+  // contra la misma foto y compensa también lo que ya había entrado.
+  let corteHist = null, libroAntes = null;
+  if (historial) {
+    try {
+      const pend = state.config._fintocHistorialPend;
+      if (pend && pend.corte && pend.antes && typeof pend.antes === 'object') { corteHist = pend.corte; libroAntes = pend.antes; }
+      else {
+        corteHist = cfg.links.reduce((min, l) => (l.cuentas || []).reduce((m, c) => { const d = _desdeFintoc(c.lastSync); return (!m || d < m) ? d : m; }, min), null);
+        libroAntes = _libroAntesDe(corteHist);
+        if (corteHist) state.config._fintocHistorialPend = { corte: corteHist, antes: libroAntes };
+      }
+    } catch (e) { console.error(e); corteHist = null; libroAntes = null; }
+  }
+  // Si el usuario cambia de perfil mientras llega una respuesta, `state` pasa
+  // a ser el del otro perfil: se corta ahí para no escribirle estos movimientos.
+  // También si vuelve al mismo perfil (o importa un respaldo): `state` ya es
+  // otro objeto y lo que quedó capturado aquí apunta al anterior.
+  const perfil = activeBusinessId, estado = state;
+  const cambioPerfil = () => activeBusinessId !== perfil || state !== estado;
   try {
     for (const l of cfg.links) {
       let nBanco = 0;
       // Saldo según el banco: una lectura por banco en cada sincronización.
       try {
         const ra = await window.electronAPI.fintocAccounts({ sk: cfg.sk, linkToken: l.token });
-        if (ra && ra.ok) _fintocAplicarSaldos(l, ra.accounts || [], ahoraISO);
+        if (!cambioPerfil() && ra && ra.ok) _fintocAplicarSaldos(l, ra.accounts || [], ahoraISO);
       } catch (e) { console.error('Fintoc saldos:', e); }
+      if (cambioPerfil()) return { cambioPerfil: true };
+      // ¿El banco se sigue actualizando? (estado real del Link)
+      try {
+        if (window.electronAPI.fintocLink) {
+          const rl = await window.electronAPI.fintocLink({ sk: cfg.sk, linkToken: l.token });
+          if (!cambioPerfil() && rl && rl.ok) l.estado = { status: rl.status, active: rl.active, refresh_status: rl.refresh_status, last_time_refreshed: rl.last_time_refreshed, at: ahoraISO };
+        }
+      } catch (e) { console.error('Fintoc link:', e); }
+      if (cambioPerfil()) return { cambioPerfil: true };
       for (const c of l.cuentas) {
         if (c.moneda && c.moneda !== 'CLP') continue;
         const appCuentaId = c.appCuentaId || state.config.cuenta_default_id;
         if (!appCuentaId) continue;
-        const since = _desdeFintoc(c.lastSync);
+        const sinceNormal = _desdeFintoc(c.lastSync);
+        const since = historial && desdeHistorial < sinceNormal ? desdeHistorial : sinceNormal;
         let r;
         try { r = await window.electronAPI.fintocMovements({ sk: cfg.sk, linkToken: l.token, accountId: c.accId, since }); }
         catch (e) { r = { ok: false, error: e.message }; }
-        if (!r || !r.ok) { errores.push(`${l.label}: ${r && r.error ? r.error : 'sin respuesta'}`); continue; }
+        if (cambioPerfil()) return { cambioPerfil: true };
+        if (!r || !r.ok) { errores.push(`${l.label}: ${r && r.error ? r.error : 'sin respuesta'}`); historialOk = false; continue; }
+        if (historial) {
+          // Desde cuándo está completo el historial de esta cuenta.
+          const primera = (r.movements || []).map(m => String(m.post_date || '').slice(0, 10)).filter(f => /^\d{4}-\d{2}-\d{2}$/.test(f)).sort()[0];
+          if (primera) c.cubreDesde = primera;
+        }
         try {
           const vistosResp = (r.movements || []).filter(m => m.id && vistos[m.id] && m.amount);
           if (_actualizarMovsVistos(vistosResp, appCuentaId)) cambioFechas = true;
@@ -11745,7 +11995,10 @@ async function sincronizarFintocTodo(silencioso, opts) {
             if (propio) { if (_aplicarTraspasoConc(m.mov, appCuentaId, { tipo: 'traspaso', otra: propio.otra, gastoDup: propio.gastoDup, ventaDup: propio.ventaDup }, lote)) cr++; return; }
             // Cuota de un crédito de "Mis deudas": solo si es clara (glosa +
             // monto). Si hay duda, queda como gasto normal (como siempre).
-            const cuota = Conciliacion.detectarCuotaDeuda(m.mov, state);
+            // Un pago antiguo que aparece al cargar el historial no se
+            // descuenta de la deuda: el saldo que escribió el usuario ya lo
+            // considera. Queda como gasto.
+            const cuota = (historial && String(m.mov.fecha || '') < sinceNormal) ? null : Conciliacion.detectarCuotaDeuda(m.mov, state);
             if (cuota && cuota.claro && Conciliacion.aplicarCuotaDeuda(state, m.mov, cuota.deuda, appCuentaId, lote, _categoriaPagoDeuda())) { cr++; cu++; return; }
             const cat = _sugerirCatConc(m.mov);
             Conciliacion.crearDesdeMovimiento(state, m.mov, appCuentaId, cat, lote); cr++;
@@ -11755,7 +12008,7 @@ async function sincronizarFintocTodo(silencioso, opts) {
         nuevos.forEach(m => { vistos[m.id] = 1; });
         if (!Array.isArray(state.cartolaLotes)) state.cartolaLotes = [];
         const cta = (state.config.cuentas || []).find(x => x.id === appCuentaId);
-        state.cartolaLotes.push({ lote, fecha: ahoraISO, account_id: appCuentaId, account_nombre: cta ? cta.nombre : '—', origen: `auto · ${l.label} · ${c.nombre}`, aplicados: ap, creados: cr });
+        state.cartolaLotes.push({ lote, fecha: ahoraISO, account_id: appCuentaId, account_nombre: cta ? cta.nombre : '—', origen: `${historial ? 'historial' : 'auto'} · ${l.label} · ${c.nombre}`, aplicados: ap, creados: cr });
         c.lastSync = ahoraISO;
         total += nuevos.length; cruzados += ap; creados += cr; porClasificar += pc; cuotas += cu; nBanco += nuevos.length;
       }
@@ -11764,12 +12017,18 @@ async function sincronizarFintocTodo(silencioso, opts) {
     const keys = Object.keys(vistos);
     if (keys.length > 8000) keys.slice(0, keys.length - 8000).forEach(k => { delete vistos[k]; });
     cfg.lastAutoSync = ahoraISO;
+    if (historial && historialOk) state.config._fintocHistorialV1 = ahoraISO;
     try { conciliarCuentasPropias(); } catch (e) { console.error(e); }
     _mpAplicarDestinoRetiros();
+    try { reclasificarNoIngresos(true); } catch (e) { console.error(e); }
+    if (libroAntes) try { _absorberHistorial(libroAntes, corteHist); } catch (e) { console.error(e); }
+    // Ya compensado: la foto no se reutiliza (si faltó un banco, la próxima carga toma una nueva).
+    delete state.config._fintocHistorialPend;
     saveState();
+    try { renderBancosAviso(); } catch (e) { console.error(e); }
     if (cambioFechas && !(total > 0)) try { refreshVistaActiva(); } catch (e) { console.error(e); }
     if (total > 0) {
-      if (!sinAviso) toast(`Bancos sincronizados: ${total} movimiento${total === 1 ? '' : 's'} nuevo${total === 1 ? '' : 's'} (${porBanco.join(' · ')})${cuotas ? ` · ${_txtCuotas(cuotas)} en Mis deudas` : ''}${porClasificar ? ` · ${porClasificar} por clasificar en Gastos` : ''}`, 'success');
+      if (!sinAviso) toast(`${historial && total > 50 ? 'Historial de tus bancos cargado' : 'Bancos sincronizados'}: ${total} movimiento${total === 1 ? '' : 's'} nuevo${total === 1 ? '' : 's'} (${porBanco.join(' · ')})${cuotas ? ` · ${_txtCuotas(cuotas)} en Mis deudas` : ''}${porClasificar ? ` · ${porClasificar} por clasificar en Gastos` : ''}`, 'success');
       try { refreshVistaActiva(); } catch (e) { console.error(e); }
     } else if (!silencioso) {
       toast(errores.length ? 'Sin movimientos nuevos (con errores en algún banco)' : 'Bancos al día: sin movimientos nuevos', errores.length ? 'error' : 'success');
@@ -11905,15 +12164,25 @@ function renderMercadoPagoCfg() {
   if (saldoBox) {
     const cta = cuentas.find(c => c.id === cfg.appCuentaId);
     if (!cfg.token || !cta) saldoBox.innerHTML = '';
-    else if (cta.saldo_banco_origen === 'mercadopago' && cta.saldo_banco !== undefined) {
+    else if (cta.saldo_banco_origen === 'mercadopago' && cta.saldo_banco !== undefined && !cfg.saldoMP) {
       const det = cta.saldo_detalle || {};
       saldoBox.innerHTML = `<div style="font-size:12px"><strong>Saldo según Mercado Pago:</strong> ${clp(cta.saldo_banco)}${det.disponible !== null && det.disponible !== undefined ? ` <span style="color:var(--text-muted)">(disponible ${clp(det.disponible)}${det.a_liberar ? ` · a liberar ${clp(det.a_liberar)}` : ''})</span>` : ''} <span style="color:var(--text-muted)">· ${escapeHtml(_saldoBancoNota(cta).replace('Saldo según Mercado Pago · ', ''))}</span></div>`;
     } else {
-      saldoBox.innerHTML = `<label>Saldo actual en Mercado Pago (CLP)</label>
+      // Saldo reconstruido con los informes (o, si aún no hay, el del libro).
+      const res = (window.SaldoReal && cfg.saldoMP) ? SaldoReal.resumen(cfg.saldoMP) : null;
+      // Piso en cero: no se sabe nada de las Reservas; decir "al menos $0" no informa.
+      const cab = !res ? ''
+        : (res.minimo && res.total < 1)
+          ? `<div style="font-size:13px; margin-bottom:8px"><strong>${res.disponible !== null ? `Disponible: ${clp(res.disponible)}` : 'No sé cuánto tienes hoy'}</strong> <span style="color:var(--text-muted)">· lo que tengas en Reservas no lo informa Mercado Pago</span></div>`
+          : `<div style="font-size:13px; margin-bottom:8px"><strong>${res.minimo ? 'Tienes al menos' : 'Total en Mercado Pago:'} ${clp(res.total)}</strong>${res.disponible !== null ? ` <span style="color:var(--text-muted)">· Disponible ${clp(res.disponible)} · En Reservas ${res.minimo ? 'al menos ' : ''}${clp(res.reservas)}</span>` : ''}</div>`;
+      const ayuda = res
+        ? (res.minimo ? 'Mercado Pago no informa cuánto tienes en Reservas. Escribe el total que ves en tu app y queda exacto.' : 'Se actualiza solo con cada sincronización. Si no calza con tu app, escribe el total que ves ahí.')
+        : (cta.saldo_estimado ? `Hoy muestra ${clp(calcularSaldoCuenta(cta.id))}, que es el mínimo posible según los movimientos leídos. Escribe el total que ves en tu app y queda exacto.` : `Hoy la app calcula ${clp(calcularSaldoCuenta(cta.id))} con los movimientos leídos. Si no calza con tu app, escribe el total que ves ahí.`);
+      saldoBox.innerHTML = `${cab}<label>Total que ves en Mercado Pago: Disponible + Reservas (CLP)</label>
         <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap">
-          <input id="mpSaldoReal" type="text" inputmode="numeric" data-clp="true" placeholder="Lo que muestra la app de Mercado Pago hoy" style="max-width:260px" />
+          <input id="mpSaldoReal" type="text" inputmode="numeric" data-clp="true" placeholder="Disponible + Reservas" style="max-width:260px" />
           <button class="btn sm" onclick="_mpAjustarSaldo()">Ajustar saldo</button>
-          <span style="font-size:11px; color:var(--text-muted)">${cta.saldo_estimado ? `Hoy muestra ${clp(calcularSaldoCuenta(cta.id))}, que es el mínimo posible según los movimientos leídos (Mercado Pago no entrega el saldo a esta aplicación).` : `Hoy la app calcula ${clp(calcularSaldoCuenta(cta.id))} con los movimientos leídos.`} Escribe el saldo que ves en tu app de Mercado Pago y queda exacto.</span>
+          <span style="font-size:11px; color:var(--text-muted)">${ayuda}</span>
         </div>`;
       if (window.Forms && Forms.bindCLPInputs) Forms.bindCLPInputs();
     }
@@ -11947,6 +12216,7 @@ function _mpUltimoHtml(cfg) {
 // Movimientos del informe → formato de cartola (positivo = entra plata).
 function _mpMovsNuevos(r) {
   const vistos = _mpVistos();
+  (r.movements || []).forEach(m => { if (m && m.id) _mpPistas[m.id] = m.segmento || m.unidad || m.canal || ''; });
   // Los rendimientos del saldo no pasan por la revisión: se suman por mes
   // en _mpAplicarRendimientos.
   return (r.movements || []).filter(m => m.id && !vistos[m.id] && m.monto && m.clase !== 'rendimiento').map(m => ({
@@ -11954,7 +12224,7 @@ function _mpMovsNuevos(r) {
     fecha: m.fecha,
     descripcion: (`Mercado Pago · ${m.descripcion}` + (m.comision ? ` (bruto ${clp(m.bruto)}, comisión ${clp(Math.abs(m.comision))})` : '')).slice(0, 250),
     monto: Math.round(m.monto),
-    _raw: { mp_id: m.id, tipo: m.tipo, clase: m.clase || null, retiro: !!m.retiro, source_id: m.source_id, metodo: m.metodoTipo, detalle: m.detalle || '', canal: m.canal || '' }
+    _raw: { mp_id: m.id, tipo: m.tipo, clase: m.clase || null, retiro: !!m.retiro, source_id: m.source_id, metodo: m.metodoTipo, detalle: m.detalle || '', canal: m.canal || '', segmento: m.segmento || '', unidad: m.unidad || '' }
   })).sort((a, b) => (a.fecha || '').localeCompare(b.fecha || ''));
 }
 // Retiros a tu banco: pide el informe de retiros (activities_withdraw) del
@@ -12020,6 +12290,92 @@ function _mpSince(cfg) {
   if (cfg.lastSync) base.setDate(base.getDate() - 7);
   return base.toISOString().slice(0, 10);
 }
+// Aplica sin preguntar movimientos nuevos de Mercado Pago, en un lote que se
+// puede retirar en Cuentas. Lo que no cruza se crea con la categoría sugerida
+// (o "Por clasificar"). Devuelve cuántos cruzó, creó y dejó sin clasificar.
+function _mpAplicarAuto(nuevos, appCuentaId, origen, ahoraISO) {
+  const lote = 'L' + Date.now() + '_mp';
+  let ap = 0, cr = 0, pc = 0;
+  Conciliacion.matchearMovimientos(nuevos, state).forEach(m => {
+    // Retiro a tu banco: traspaso si el abono ya está en la app; si no,
+    // se recuerda para reconocerlo cuando llegue.
+    if (m.mov._raw && m.mov._raw.retiro) {
+      const dec = _mpRetiroDecision(m.mov, appCuentaId);
+      if (dec.tipo === 'traspaso') { if (_aplicarTraspasoConc(m.mov, appCuentaId, dec, lote)) cr++; }
+      else _registrarRetiroMP(m.mov, lote);
+      return;
+    }
+    if (m.candidatos && m.candidatos.length) {
+      Conciliacion.aplicarMatch(state, m.mov, m.candidatos[0], appCuentaId, lote); ap++;
+    } else {
+      const cat = _sugerirCatConc(m.mov);
+      Conciliacion.crearDesdeMovimiento(state, m.mov, appCuentaId, cat, lote); cr++;
+      if (m.mov.monto < 0 && !cat) pc++;
+    }
+  });
+  const vistos = _mpVistos();
+  nuevos.forEach(m => { vistos[m._raw.mp_id] = 1; });
+  _mpPodarVistos();
+  if (!Array.isArray(state.cartolaLotes)) state.cartolaLotes = [];
+  const cta = (state.config.cuentas || []).find(x => x.id === appCuentaId);
+  state.cartolaLotes.push({ lote, fecha: ahoraISO, account_id: appCuentaId, account_nombre: cta ? cta.nombre : '—', origen, aplicados: ap, creados: cr });
+  return { ap, cr, pc };
+}
+// Una sola vez (perfil personal): si el historial de los bancos parte antes
+// que lo leído de Mercado Pago, se lee también ese tramo de Mercado Pago
+// (hasta un año atrás), para que esos meses queden completos por los dos
+// lados. En segundo plano y sin avisos; si falla, se reintenta en la
+// próxima sincronización.
+let _mpHistorialEnCurso = false;
+async function _mpCargarHistorial() {
+  const cfg = _mpCfg();
+  if (state.config._mpHistorialV1 || _mpHistorialEnCurso || !esPerfilPersonal() || !_mpDisponible()) return;
+  if (!cfg.token || !cfg.lastSync || !cfg.appCuentaId || !state.config._fintocHistorialV1) return;
+  // desde: día desde el que quedó leído todo lo de Mercado Pago (si se leyó un tramo anterior).
+  const listo = (desde) => { state.config._mpHistorialV1 = new Date().toISOString(); if (desde) cfg.historialDesde = desde; delete cfg.pendienteHistorial; saveState(); };
+  const desdeBancos = _bancosDesde();
+  const primerMP = [].concat(
+    (state.gastos || []).filter(g => g.mp_id).map(g => g.fecha),
+    (state.ventasManuales || []).filter(v => v.mp_id).map(v => v.fecha),
+    _mpRetiros().map(r => r.fecha)
+  ).map(f => String(f || '').slice(0, 10)).filter(Boolean).sort()[0];
+  const tope = _ymdLocal(new Date(Date.now() - 365 * 86400000));
+  const since = desdeBancos && desdeBancos > tope ? desdeBancos : tope;
+  // Sin historial de bancos o sin nada anterior que leer: no hay tramo que completar.
+  if (!desdeBancos || !primerMP || since >= primerMP) { listo(); return; }
+  const d = new Date(primerMP + 'T12:00:00'); d.setDate(d.getDate() - 1);
+  const until = _ymdLocal(d);
+  const perfil = activeBusinessId, estado = state;
+  const appCuentaId = cfg.appCuentaId;
+  _mpHistorialEnCurso = true;
+  try {
+    let r;
+    try { r = await window.electronAPI.mpSync({ token: cfg.token, since, until, incluirRetiros: !!cfg.incluirRetiros, pendiente: cfg.pendienteHistorial || null }); }
+    catch (e) { r = { ok: false, error: e.message }; }
+    if (activeBusinessId !== perfil || state !== estado) return; // cambió de perfil mientras tanto
+    if (!r || !r.ok) {
+      console.error('Mercado Pago (historial):', r && r.error);
+      if (r && r.pendiente) cfg.pendienteHistorial = r.pendiente; else delete cfg.pendienteHistorial;
+      saveState();
+      return;
+    }
+    const ahoraISO = new Date().toISOString();
+    const nuevos = _mpMovsNuevos(r);
+    // Todo lo que se carga acá es anterior a lo ya leído: no mueve los saldos de hoy.
+    let libroAntes = null;
+    try { libroAntes = _libroAntesDe(primerMP); } catch (e) { console.error(e); }
+    if (nuevos.length) _mpAplicarAuto(nuevos, appCuentaId, 'historial · Mercado Pago', ahoraISO);
+    _mpAplicarRendimientos(r, appCuentaId);
+    try { conciliarCuentasPropias(); } catch (e) { console.error(e); }
+    try { reclasificarNoIngresos(true); } catch (e) { console.error(e); }
+    if (libroAntes) try { _absorberHistorial(libroAntes, primerMP); } catch (e) { console.error(e); }
+    listo(since);
+    // Cambian los meses completos (y quizás movimientos): se repinta lo que está a la vista.
+    try { refreshVistaActiva(); } catch (e) { console.error(e); }
+  } finally {
+    _mpHistorialEnCurso = false;
+  }
+}
 let _mpSyncEnCurso = false;
 // silencioso=false: abre la revisión (paso 2 del modal de cartola).
 // silencioso=true: aplica solo (auto al abrir la app), en un lote retirable.
@@ -12034,6 +12390,10 @@ async function sincronizarMercadoPago(silencioso, opts) {
   if (!appCuentaId) { if (!silencioso) toast('Crea una cuenta en Cuentas para registrar lo de Mercado Pago', 'error'); return; }
   _mpSyncEnCurso = true;
   const ahoraISO = new Date().toISOString();
+  // El informe tarda minutos: si mientras tanto el usuario cambia de perfil,
+  // `state` ya es el del otro perfil y no se le escribe nada de esto.
+  const perfil = activeBusinessId, estado = state;
+  const cambioPerfil = () => activeBusinessId !== perfil || state !== estado;
   if (!silencioso) {
     toast('Pidiendo el informe a Mercado Pago… la primera vez puede tardar un par de minutos', '');
     _mpEstado('Pidiendo el informe a Mercado Pago… puede tardar hasta 5 minutos por tramo. Puedes seguir usando la app: cuando llegue se abre la revisión sola.');
@@ -12042,6 +12402,7 @@ async function sincronizarMercadoPago(silencioso, opts) {
     let r;
     try { r = await window.electronAPI.mpSync({ token: cfg.token, since: _mpSince(cfg), incluirRetiros: !!cfg.incluirRetiros, pendiente: cfg.pendienteInforme || null }); }
     catch (e) { r = { ok: false, error: e.message }; }
+    if (cambioPerfil()) return { cambioPerfil: true };
     if (!r || !r.ok) {
       console.error('Mercado Pago sync:', r);
       cfg.ultimo = { at: ahoraISO, ok: false, error: (r && r.error) || 'No pude leer Mercado Pago', detalle: (r && r.detalle) || '' };
@@ -12058,18 +12419,25 @@ async function sincronizarMercadoPago(silencioso, opts) {
     delete cfg.pendienteInforme;
     cfg.ultimo = _mpResumenSync(r, nuevos.length, ahoraISO);
     _mpAplicarSaldoReal(r.saldoMP, appCuentaId, ahoraISO);
+    // Saldo real: avanza con las filas leídas y, aparte, se relee el disponible.
+    const avSaldo = _mpSaldoAvanzar(r, appCuentaId, ahoraISO);
+    _mpLeerLiberaciones(r, appCuentaId, avSaldo).then(() => _mpCargarHistorial()).catch(e => console.error(e));
     try { conciliarCuentasPropias(); } catch (e) { console.error(e); }
     _mpAplicarDestinoRetiros();
     _mpEstimarPiso(appCuentaId);
     // Retiros: el informe de actividades de MP dice a qué banco fue cada uno.
     // Si no está disponible, siguen como hasta ahora (sin cuenta de destino).
     await _mpLigarDestinoRetiros(nuevos, cfg, appCuentaId);
+    // Lo ya anotado quedó guardado con el perfil anterior; los movimientos
+    // nuevos vuelven a llegar en su próxima sincronización.
+    if (cambioPerfil()) return { cambioPerfil: true };
     const rend = _mpAplicarRendimientos(r, appCuentaId);
     cfg.ultimo.rendimientos = rend.monto;
     const txtRend = rend.monto ? ` · rendimientos del saldo +${clp(rend.monto)} (ya registrados)` : '';
     if (!nuevos.length) {
       cfg.lastSync = ahoraISO;
       if (silencioso) cfg.lastAutoSync = ahoraISO;
+      try { reclasificarNoIngresos(true); } catch (e) { console.error(e); }
       saveState();
       if (!silencioso) {
         toast((r.vacio ? 'Mercado Pago devolvió un informe vacío para ese período' : 'Mercado Pago al día: sin movimientos nuevos') + txtRend, 'success');
@@ -12094,33 +12462,10 @@ async function sincronizarMercadoPago(silencioso, opts) {
     }
     // Automático: aplicar sin preguntar. Lo que no cruza se crea con la
     // categoría sugerida (o "Por clasificar"). Lote retirable en Cuentas.
-    const lote = 'L' + Date.now() + '_mp';
-    let ap = 0, cr = 0, pc = 0;
-    Conciliacion.matchearMovimientos(nuevos, state).forEach(m => {
-      // Retiro a tu banco: traspaso si el abono ya está en la app; si no,
-      // se recuerda para reconocerlo cuando llegue. Nunca es gasto.
-      if (m.mov._raw && m.mov._raw.retiro) {
-        const dec = _mpRetiroDecision(m.mov, appCuentaId);
-        if (dec.tipo === 'traspaso') { if (_aplicarTraspasoConc(m.mov, appCuentaId, dec, lote)) cr++; }
-        else _registrarRetiroMP(m.mov, lote);
-        return;
-      }
-      if (m.candidatos && m.candidatos.length) {
-        Conciliacion.aplicarMatch(state, m.mov, m.candidatos[0], appCuentaId, lote); ap++;
-      } else {
-        const cat = _sugerirCatConc(m.mov);
-        Conciliacion.crearDesdeMovimiento(state, m.mov, appCuentaId, cat, lote); cr++;
-        if (m.mov.monto < 0 && !cat) pc++;
-      }
-    });
-    const vistos = _mpVistos();
-    ids.forEach(id => { vistos[id] = 1; });
-    _mpPodarVistos();
-    if (!Array.isArray(state.cartolaLotes)) state.cartolaLotes = [];
-    const cta = (state.config.cuentas || []).find(x => x.id === appCuentaId);
-    state.cartolaLotes.push({ lote, fecha: ahoraISO, account_id: appCuentaId, account_nombre: cta ? cta.nombre : '—', origen: 'auto · Mercado Pago', aplicados: ap, creados: cr });
+    const { ap, cr, pc } = _mpAplicarAuto(nuevos, appCuentaId, 'auto · Mercado Pago', ahoraISO);
     cfg.lastSync = ahoraISO; cfg.lastAutoSync = ahoraISO;
     cfg.ultimo.pendientes = 0; cfg.ultimo.confirmados = ap + cr;
+    try { reclasificarNoIngresos(true); } catch (e) { console.error(e); }
     saveState();
     if (!sinAviso) toast(`Mercado Pago: ${nuevos.length} movimiento${nuevos.length === 1 ? '' : 's'} nuevo${nuevos.length === 1 ? '' : 's'} (${ap} cruzado${ap === 1 ? '' : 's'}, ${cr} creado${cr === 1 ? '' : 's'})${pc ? ` · ${pc} por clasificar` : ''}${txtRend}`, 'success');
     try { refreshVistaActiva(); } catch (e) { console.error(e); }
@@ -12927,6 +13272,110 @@ function conciliarCuentasPropias() {
   if (retiros || propios) { saveState(); console.log(`[traspasos] retiros MP cerrados: ${retiros} · traspasos entre cuentas propias: ${propios}`); }
   return { retiros, propios };
 }
+// ─── Lo que no es ingreso ni gasto (NoIngresos) ───
+// Rubro que informó Mercado Pago para los movimientos leídos en esta sesión:
+// un pago con saldo sin rubro puede ser el pago de un préstamo.
+const _mpPistas = {};
+// Desde qué día hay movimientos de todos los bancos conectados (según la
+// carga del historial), o null si no se sabe. Fintoc guarda la misma
+// profundidad para todas las cuentas de un banco: vale el movimiento más
+// antiguo de cualquiera de ellas. Un banco sin movimientos no cambia nada.
+function _bancosDesde() {
+  if (!state.config._fintocHistorialV1) return null;
+  let desde = null;
+  ((((state.config.fintoc || {}).links)) || []).forEach(l => {
+    const d = (l.cuentas || []).map(c => c.cubreDesde).filter(Boolean).sort()[0];
+    if (d && (!desde || d > desde)) desde = d;
+  });
+  return desde;
+}
+// Desde qué día hay movimientos de todo lo conectado (bancos y Mercado
+// Pago), o null si no se sabe. Los meses anteriores están incompletos: el
+// plan financiero no los promedia.
+function _datosDesde() {
+  const fechas = [];
+  const b = _bancosDesde();
+  if (b) fechas.push(b);
+  const mp = (state.config && state.config.mercadopago) || {};
+  if (mp.token && mp.appCuentaId) {
+    const primero = mp.historialDesde || [].concat(
+      (state.gastos || []).filter(g => g.mp_id).map(g => g.fecha),
+      (state.ventasManuales || []).filter(v => v.mp_id).map(v => v.fecha),
+      (state.mpRetiros || []).map(r => r.fecha)
+    ).map(f => String(f || '').slice(0, 10)).filter(Boolean).sort()[0];
+    if (primero) fechas.push(primero);
+  }
+  return fechas.length ? fechas.sort().pop() : null;
+}
+// ─── Cargar historial no cambia cuánta plata hay hoy ───
+// En las cuentas cuyo saldo se calcula con los movimientos (las que no
+// tienen saldo informado por un banco) y en la de Mercado Pago, lo que se
+// registre con fecha anterior a `corte` se compensa en el saldo inicial: el
+// saldo de hoy queda igual y lo que cambia es con cuánto partió la cuenta.
+// Efecto en el saldo de una cuenta de todo lo registrado antes de `corte`.
+function _efectoLibroAntes(cuentaId, corte) {
+  const antes = (f) => { const d = String(f || '').slice(0, 10); return !!d && d < corte; };
+  const copia = Object.assign({}, state, {
+    config: Object.assign({}, state.config, { cuentas: (state.config.cuentas || []).map(c => c.id === cuentaId ? Object.assign({}, c, { saldo_banco: undefined, saldo_inicial: 0 }) : c) }),
+    gastos: (state.gastos || []).filter(g => antes(g.fecha)),
+    ventasManuales: (state.ventasManuales || []).filter(v => antes(v.fecha)),
+    transferencias: (state.transferencias || []).filter(t => antes(t.fecha)),
+    cobros: (state.cobros || []).map(c => Object.assign({}, c, { pagos: (c.pagos || []).filter(p => antes(p.fecha)) })),
+  });
+  return Cuentas.calcularSaldoCuenta(copia, cuentaId, {});
+}
+// Foto antes de cargar historial: { cuentaId: efecto }.
+function _libroAntesDe(corte) {
+  const out = {};
+  if (!corte) return out;
+  (state.config.cuentas || []).forEach(c => {
+    const delBanco = c.saldo_banco !== undefined && c.saldo_banco !== null && c.saldo_banco !== '' && c.saldo_banco_origen !== 'mercadopago';
+    if (!delBanco) out[c.id] = _efectoLibroAntes(c.id, corte);
+  });
+  return out;
+}
+// Después de cargarlo: compensa en el saldo inicial lo que cambió. Devuelve cuántas cuentas ajustó.
+function _absorberHistorial(antes, corte) {
+  let n = 0;
+  if (!antes || !corte) return n;
+  (state.config.cuentas || []).forEach(c => {
+    if (!Object.prototype.hasOwnProperty.call(antes, c.id)) return;
+    const delta = Math.round(_efectoLibroAntes(c.id, corte) - antes[c.id]);
+    if (!delta) return;
+    c.saldo_inicial = Number(c.saldo_inicial || 0) - delta;
+    n++;
+  });
+  return n;
+}
+// Días entre los que la app tiene los movimientos de todos los bancos.
+function _bancosCobertura() {
+  const desde = _bancosDesde();
+  const hasta = desde ? _bancosEstado().frescoHasta : null;
+  return (desde && hasta) ? { desde, hasta } : null;
+}
+// Pasada sobre lo ya registrado (perfil personal): traspasos desde cuentas
+// propias no conectadas, préstamos, cargos anulados y retiros de Mercado
+// Pago que nunca llegaron a un banco. Se puede llamar siempre: lo ya
+// convertido no se vuelve a tocar. Devuelve lo que cambió.
+function reclasificarNoIngresos(sinGuardar) {
+  if (!window.NoIngresos || !esPerfilPersonal()) return null;
+  const cfg = _mpCfg();
+  const cats = state.config.categorias || [];
+  const r = NoIngresos.reclasificar(state, {
+    uid, esNombrePropio: _esNombrePropio,
+    mpCuentaId: cfg.appCuentaId || null,
+    bancos: _bancosCobertura(),
+    destinoRetiros: !!cfg.destinoRetiros,
+    pistasMP: _mpPistas,
+    catInteres: cats.includes('Comisiones e intereses bancarios') ? 'Comisiones e intereses bancarios' : 'Por clasificar',
+    catDeudas: _categoriaPagoDeuda(),
+  });
+  if (r && r.total) {
+    console.log('[no ingresos] ' + JSON.stringify(r));
+    if (!sinGuardar) saveState();
+  }
+  return r;
+}
 // Retiros de Mercado Pago ya leídos que todavía no tienen su abono en el
 // banco. Cuando el abono llega (por Fintoc o cartola) se reconoce como
 // traspaso MP → banco aunque venga sin glosa.
@@ -12960,8 +13409,85 @@ function _mpAplicarSaldoReal(saldoMP, cuentaId, at) {
     cta.saldo_banco = saldoMP.total; cta.saldo_banco_at = at || new Date().toISOString();
     cta.saldo_detalle = { disponible: saldoMP.disponible, a_liberar: saldoMP.a_liberar };
     cta.saldo_banco_origen = 'mercadopago';
-  } else if (cta.saldo_banco_origen === 'mercadopago') {
-    delete cta.saldo_banco; delete cta.saldo_banco_at; delete cta.saldo_detalle; delete cta.saldo_banco_origen;
+    delete cta.saldo_minimo;
+  } else if (cta.saldo_banco_origen === 'mercadopago' && !_mpCfg().saldoMP) {
+    delete cta.saldo_banco; delete cta.saldo_banco_at; delete cta.saldo_detalle; delete cta.saldo_banco_origen; delete cta.saldo_minimo;
+  }
+}
+// ---------- Saldo real de Mercado Pago (cuando su API no lo entrega) ----------
+// SaldoReal reconstruye el total (disponible + reservas) con los informes de
+// la cuenta; su estado se guarda en la configuración (saldoMP) y el resultado
+// se escribe como "saldo según Mercado Pago" de la cuenta, igual que el saldo
+// que informa un banco. Si es un piso ("al menos"), la cuenta queda marcada
+// con saldo_minimo hasta que el usuario escriba el total real.
+function _mpSaldoAplicar(cuentaId, at) {
+  const cfg = _mpCfg();
+  const cta = (state.config.cuentas || []).find(c => c.id === (cuentaId || cfg.appCuentaId));
+  const res = (window.SaldoReal && cfg.saldoMP) ? SaldoReal.resumen(cfg.saldoMP) : null;
+  if (!cta || !res) return false;
+  cta.saldo_banco = res.total;
+  cta.saldo_banco_at = at || new Date().toISOString();
+  cta.saldo_banco_origen = 'mercadopago';
+  cta.saldo_minimo = !!res.minimo;
+  cta.saldo_detalle = res.disponible === null ? {} : { disponible: res.disponible, reservas: res.reservas };
+  delete cta.saldo_estimado; delete cta.saldo_estimado_at;
+  return true;
+}
+// Avanza el saldo con las filas que trajo la sincronización (r) y, si se
+// leyó, con el informe de liberaciones (rel). Devuelve lo que entrega
+// SaldoReal.avanzar, o null si todavía no se puede calcular.
+function _mpSaldoAvanzar(r, cuentaId, at, rel) {
+  const cfg = _mpCfg();
+  if (!window.SaldoReal || !r || (r.saldoMP && r.saldoMP.ok) || !Array.isArray(r.saldoFilas)) return null;
+  let av = null;
+  try { av = SaldoReal.avanzar(cfg.saldoMP || null, r.saldoFilas, rel || null, { finSet: r.saldoFin, iniSet: r.saldoIni }); }
+  catch (e) { console.error('Saldo de Mercado Pago:', e); return null; }
+  if (!av) return null;
+  cfg.saldoMP = av.estado;
+  _mpSaldoAplicar(cuentaId, at);
+  return av;
+}
+// Lee el informe de Liberaciones (el dinero disponible) en segundo plano: la
+// primera vez, junto con las transacciones de los últimos meses, para tener
+// un punto de partida; después, cuando hubo movimientos o pasó un día. Sin
+// avisos: si falla, el saldo se sigue moviendo con cada sincronización.
+let _mpLiberacionesEnCurso = false;
+async function _mpLeerLiberaciones(r, cuentaId, av) {
+  const cfg = _mpCfg();
+  if (_mpLiberacionesEnCurso || !cfg.token || !window.SaldoReal || !window.electronAPI || !window.electronAPI.mpSaldoReal) return;
+  if (r && r.saldoMP && r.saldoMP.ok) return;
+  const frio = !cfg.saldoMP;
+  const hace = cfg.saldoMPRelAt ? Date.now() - new Date(cfg.saldoMPRelAt).getTime() : Infinity;
+  if (!frio && !(av && av.nuevas > 0) && !cfg.pendienteLiberaciones && hace < 24 * 3600000) return;
+  if (!frio && !(r && Array.isArray(r.saldoFilas))) return;
+  _mpLiberacionesEnCurso = true;
+  const perfil = activeBusinessId, estado = state;
+  try {
+    const args = frio
+      ? { token: cfg.token, since: _ymdLocal(new Date(Date.now() - 84 * 86400000)), conTransacciones: true, pendiente: cfg.pendienteLiberaciones || null }
+      : { token: cfg.token, since: r.since, until: r.until, pendiente: cfg.pendienteLiberaciones || null };
+    let x;
+    try { x = await window.electronAPI.mpSaldoReal(args); } catch (e) { x = { ok: false, error: e.message }; }
+    if (activeBusinessId !== perfil || state !== estado) return; // cambió de perfil mientras tanto
+    if (!x || !x.ok) {
+      console.error('Mercado Pago (liberaciones):', x && x.error);
+      if (x && x.pendiente) cfg.pendienteLiberaciones = x.pendiente; else delete cfg.pendienteLiberaciones;
+      saveState();
+      return;
+    }
+    delete cfg.pendienteLiberaciones;
+    let av2 = null;
+    try {
+      av2 = frio
+        ? SaldoReal.avanzar(cfg.saldoMP || null, x.set || [], x.rel, { finSet: x.finSet, iniSet: x.iniSet, finRel: x.finRel })
+        : SaldoReal.avanzar(cfg.saldoMP || null, r.saldoFilas, x.rel, { finSet: r.saldoFin, iniSet: r.saldoIni, finRel: x.finRel });
+    } catch (e) { console.error('Saldo de Mercado Pago:', e); }
+    if (av2) { cfg.saldoMP = av2.estado; cfg.saldoMPRelAt = new Date().toISOString(); _mpSaldoAplicar(cuentaId); }
+    saveState();
+    try { renderMercadoPagoCfg(); } catch (e) { console.error(e); }
+    try { refreshVistaActiva(); } catch (e) { console.error(e); }
+  } finally {
+    _mpLiberacionesEnCurso = false;
   }
 }
 // Mercado Pago no puede quedar en negativo. Si la app solo conoce los
@@ -12988,19 +13514,26 @@ function _mpEstimarPiso(cuentaId) {
   cta.saldo_estimado_at = new Date().toISOString();
   return true;
 }
-// Ajuste manual: el usuario escribe el saldo que ve en la app de Mercado
-// Pago y el saldo inicial de la cuenta se corrige para que calce.
+// Ajuste manual: el usuario escribe el total que ve en la app de Mercado
+// Pago (disponible + reservas). Queda como saldo exacto y desde ahí se mueve
+// solo con cada sincronización; el saldo inicial de la cuenta también se
+// corrige para que el libro calce.
 function _mpAjustarSaldo() {
   const cfg = _mpCfg();
   const cta = (state.config.cuentas || []).find(c => c.id === cfg.appCuentaId);
   if (!cta) { toast('Elige primero la cuenta de Mercado Pago', 'error'); return; }
   const inp = document.getElementById('mpSaldoReal');
-  if (inp && !String(inp.value || '').trim()) { toast('Escribe el saldo que muestra Mercado Pago', 'error'); return; }
+  if (inp && !String(inp.value || '').trim()) { toast('Escribe el total que ves en Mercado Pago', 'error'); return; }
   const valor = Forms.parsearCLP(inp ? inp.value : '');
-  delete cta.saldo_banco; delete cta.saldo_banco_at; delete cta.saldo_banco_origen; delete cta.saldo_detalle;
+  // ¿Menos de lo que los informes prueban que hay? Lo más probable es que
+  // falte sumar las Reservas.
+  const piso = window.SaldoReal ? SaldoReal.pisoQueContradice(cfg.saldoMP, valor) : 0;
+  if (piso > 0 && !confirm(`Mercado Pago informa que tienes al menos ${clp(piso)} entre disponible y reservas.\n\n¿Seguro que ${clp(valor)} es el total (Disponible + Reservas)?`)) return;
+  delete cta.saldo_banco; delete cta.saldo_banco_at; delete cta.saldo_banco_origen; delete cta.saldo_detalle; delete cta.saldo_minimo;
   const actual = calcularSaldoCuenta(cta.id);
   cta.saldo_inicial = Number(cta.saldo_inicial || 0) + (valor - actual);
   cta.saldo_ajustado_manual = true; delete cta.saldo_estimado; delete cta.saldo_estimado_at;
+  if (window.SaldoReal) { cfg.saldoMP = SaldoReal.anclar(cfg.saldoMP || null, valor, Date.now()); _mpSaldoAplicar(cta.id); }
   saveState();
   if (inp) inp.value = '';
   toast(`Saldo de ${cta.nombre} ajustado a ${clp(valor)}`, 'success');
@@ -13269,6 +13802,19 @@ function _mpRetirosAEntidad(entidadId, diasMin) {
     if (r) { r.usado = true; r.transferencia_id = null; r.aporte_id = res && res.ref ? res.ref.id : null; }
     n++;
   });
+  // También los que, por no llegar a ningún banco, habían quedado como gasto
+  // sin clasificar (y nadie clasificó).
+  (state.gastos || []).filter(g => g.retiro_mp && !g.no_reclasificar && g.account_id === mpId && (g.categoria === 'Por clasificar' || !g.categoria)).slice().forEach(g => {
+    if (diasMin && _diasEntre(g.fecha, hoy) < diasMin) return;
+    const r = _mpRetiros().find(x => x.gasto_id === g.id);
+    const lote = ((state.conciliaciones || []).find(c => c.ref_type === 'gasto' && c.ref_id === g.id) || {}).lote || null;
+    state.gastos = (state.gastos || []).filter(x => x.id !== g.id);
+    state.conciliaciones = (state.conciliaciones || []).filter(c => !(c.ref_type === 'gasto' && c.ref_id === g.id));
+    const mov = { fecha: g.fecha, monto: -Math.abs(Number(g.monto || 0)), descripcion: 'Retiro de Mercado Pago', _raw: { mp_id: g.mp_id || null } };
+    const res = _aplicarEntidadConc(mov, mpId, ent.id, lote);
+    if (r) { r.usado = true; r.transferencia_id = null; delete r.gasto_id; r.aporte_id = res && res.ref ? res.ref.id : null; }
+    n++;
+  });
   if (n) saveState();
   return n;
 }
@@ -13470,6 +14016,7 @@ function confirmarConciliacion() {
     _mpPodarVistos();
     _mpCfg().lastSync = new Date().toISOString();
   }
+  try { reclasificarNoIngresos(true); } catch (e) { console.error(e); }
   saveState();
   cerrarModalConciliacion();
   toast(`${(fintocInfo || mpInfo) ? 'Movimientos aplicados' : 'Cartola aplicada'}: ${aplicados} cruzado(s), ${creados} creado(s)${cuotas ? ` · ${_txtCuotas(cuotas)} en Mis deudas` : ''}`, 'success');
@@ -13544,6 +14091,7 @@ function retirarLoteCartola(lote) {
 }
 
 function renderCuentas() {
+  renderBancosAviso();
   asegurarCuentaDefault();
   const cuentas = state.config.cuentas || [];
   const detalles = cuentas.map(c => ({ ...c, saldo: calcularSaldoCuenta(c.id) }));
@@ -13557,7 +14105,11 @@ function renderCuentas() {
   document.getElementById('cuentasTotal').textContent = clp(total);
   const sub = document.getElementById('cuentasTotalSub');
   const excluidas = detalles.filter(c => c.excluir_del_total);
-  if (sub) sub.textContent = excluidas.length ? `+ ${clp(totalBruto - total)} en ${excluidas.length} cuenta${excluidas.length === 1 ? '' : 's'} que no suman` : '';
+  const conPiso = detalles.filter(c => !c.excluir_del_total && c.saldo_minimo === true && c.saldo_banco_origen === 'mercadopago');
+  if (sub) sub.textContent = [
+    conPiso.length ? `al menos: falta el total real de ${conPiso.map(c => c.nombre).join(', ')}` : '',
+    excluidas.length ? `+ ${clp(totalBruto - total)} en ${excluidas.length} cuenta${excluidas.length === 1 ? '' : 's'} que no suman` : '',
+  ].filter(Boolean).join(' · ');
   document.getElementById('cuentasCantidad').textContent = String(cuentas.length);
   document.getElementById('cuentasEfectivo').textContent = clp(efectivo);
   document.getElementById('cuentasBanco').textContent = clp(banco);
@@ -13724,9 +14276,18 @@ function _leerBancoCuenta() {
 }
 // Etiquetas del modal según el tipo: una tarjeta de crédito se registra
 // por lo que debes (saldo negativo) y tiene cupo.
+// true mientras el modal se abrió para actualizar lo que se debe en una tarjeta.
+let _cuentaConfirmaSaldo = false;
+const _CUENTA_SALDO_HINT = 'Lo que debes hoy en la tarjeta. Se guarda como saldo negativo: baja cuando la pagas y sube con lo que cargas a ella.';
 function _cuentaTipoUI() {
   const tarjeta = document.getElementById('cuentaTipo').value === 'tarjeta';
   document.getElementById('cuentaSaldoLbl').textContent = tarjeta ? 'Deuda actual de la tarjeta (CLP)' : 'Saldo inicial (CLP)';
+  // La app no ve las compras de una tarjeta registrada a mano: se dice de cuándo es el monto.
+  const idEd = document.getElementById('cuentaId').value;
+  const ed = idEd ? (state.config.cuentas || []).find(c => c.id === idEd) : null;
+  document.getElementById('cuentaSaldoHint').textContent = (tarjeta && ed && ed.saldo_at && window.SaldoReal)
+    ? `Lo que debes hoy en la tarjeta. Lo actualizaste por última vez el ${SaldoReal.fechaCorta(String(ed.saldo_at).slice(0, 10), _hoyLocalYMD())}: la app no ve sus compras, así que conviene ponerlo al día cada mes.`
+    : _CUENTA_SALDO_HINT;
   document.getElementById('cuentaSaldoHint').style.display = tarjeta ? '' : 'none';
   document.getElementById('cuentaCupoWrap').style.display = tarjeta ? '' : 'none';
   document.getElementById('cuentaTasaWrap').style.display = tarjeta ? '' : 'none';
@@ -13738,6 +14299,7 @@ function _leerTasaTarjeta() {
   return v && isFinite(n) && n >= 0 && n < 100 ? n : null;
 }
 function abrirModalCuenta(tipo) {
+  _cuentaConfirmaSaldo = false;
   document.getElementById('modalCuentaTitulo').textContent = tipo === 'tarjeta' ? 'Nueva tarjeta de crédito' : 'Nueva cuenta';
   document.getElementById('cuentaId').value = '';
   document.getElementById('cuentaNombre').value = '';
@@ -13763,6 +14325,7 @@ function abrirModalCuenta(tipo) {
 function editarCuenta(id) {
   const c = getCuenta(id);
   if (!c) return;
+  _cuentaConfirmaSaldo = false;
   document.getElementById('modalCuentaTitulo').textContent = 'Editar cuenta';
   document.getElementById('cuentaId').value = id;
   document.getElementById('cuentaNombre').value = c.nombre || '';
@@ -13793,7 +14356,7 @@ function editarCuenta(id) {
   document.getElementById('modalCuenta').classList.add('show');
 }
 
-function cerrarModalCuenta() { document.getElementById('modalCuenta').classList.remove('show'); }
+function cerrarModalCuenta() { _cuentaConfirmaSaldo = false; document.getElementById('modalCuenta').classList.remove('show'); }
 
 function guardarCuenta() {
   const id = document.getElementById('cuentaId').value;
@@ -13823,6 +14386,11 @@ function guardarCuenta() {
   });
   // Una tarjeta registrada a mano no tiene "saldo según el banco".
   if (tipo === 'tarjeta' && !obj.fintoc_acc) { delete obj.saldo_banco; delete obj.saldo_banco_at; }
+  // Tarjeta: se anota de qué día es lo que se debe (al crearla, al cambiar el
+  // monto o al confirmarlo desde "Tu salud financiera").
+  if (tipo === 'tarjeta') {
+    if (!existente || Number(existente.saldo_inicial || 0) !== obj.saldo_inicial || _cuentaConfirmaSaldo) obj.saldo_at = _hoyLocalYMD();
+  } else delete obj.saldo_at;
   if (!state.config.cuentas) state.config.cuentas = [];
   if (id) {
     state.config.cuentas = state.config.cuentas.map(c => c.id === id ? obj : c);
@@ -13840,6 +14408,8 @@ function guardarCuenta() {
   cerrarModalCuenta();
   toast('Cuenta guardada', 'success');
   renderCuentas();
+  // Si se editó desde el inicio (p. ej. desde "Tu salud financiera"), se repinta.
+  if (document.querySelector('.view.active')?.id === 'view-dashboard') { try { renderDashboard(); } catch (e) { console.error(e); } }
 }
 
 /* =================================================================
@@ -13856,7 +14426,9 @@ function _poblarSelectCuentaTrf(selId, valor) {
   const sel = document.getElementById(selId);
   if (!sel) return;
   const cuentas = state.config.cuentas || [];
-  sel.innerHTML = cuentas.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.nombre)}</option>`).join('');
+  // Una punta que no es una cuenta de la app (otra cuenta tuya, préstamo…) se conserva al editar.
+  const extra = (valor && window.NoIngresos && NoIngresos.esVirtual(valor)) ? `<option value="${escapeHtml(valor)}">${escapeHtml(NoIngresos.nombreCuenta(valor))}</option>` : '';
+  sel.innerHTML = extra + cuentas.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.nombre)}</option>`).join('');
   if (valor) sel.value = valor;
 }
 function abrirModalTransferencia(id) {
@@ -13874,6 +14446,7 @@ function abrirModalTransferencia(id) {
   _poblarSelectCuentaTrf('trfDestino', destDef);
   document.getElementById('trfNota').value = t ? (t.nota || '') : '';
   document.getElementById('trfBtnEliminar').style.display = t ? '' : 'none';
+  _trfCorregirUI(t);
   document.getElementById('modalTransferencia').classList.add('show');
   setTimeout(() => document.getElementById('trfMonto').focus(), 80);
 }
@@ -13892,7 +14465,11 @@ function guardarTransferencia() {
   const list = _transferencias();
   if (id) {
     const t = list.find(x => x.id === id);
-    if (t) Object.assign(t, { fecha, monto, cuenta_origen: origen, cuenta_destino: destino, nota });
+    if (t) {
+      Object.assign(t, { fecha, monto, cuenta_origen: origen, cuenta_destino: destino, nota });
+      // Con las dos puntas en cuentas de la app ya es un traspaso común.
+      if (window.NoIngresos && !NoIngresos.esVirtual(origen) && !NoIngresos.esVirtual(destino)) { delete t.auto; delete t.par; }
+    }
   } else {
     list.push({ id: uid(), fecha, monto, cuenta_origen: origen, cuenta_destino: destino, nota });
   }
@@ -13910,6 +14487,40 @@ function eliminarTransferencia(id) {
   renderCuentas();
   toast('Transferencia eliminada', '');
 }
+// Nombre de una punta de un traspaso: una cuenta de la app o una que no lo
+// es (otra cuenta tuya no conectada, préstamo, movimiento anulado, en camino).
+function _nombreCuentaTrf(id) {
+  const v = window.NoIngresos ? NoIngresos.nombreCuenta(id) : (id === MP_TRANSITO ? 'En camino a tu banco' : null);
+  if (v) return v;
+  const c = (state.config.cuentas || []).find(x => x.id === id);
+  return c ? c.nombre : '';
+}
+// En un traspaso con una punta que no es cuenta de la app: por qué no cuenta
+// como ingreso o gasto, y un botón para corregirlo si la app se equivocó.
+function _trfCorregirUI(t) {
+  const el = document.getElementById('trfCorregir');
+  if (!el) return;
+  const NI = window.NoIngresos;
+  const entra = !!(t && NI && NI.esVirtual(t.cuenta_origen) && !NI.esVirtual(t.cuenta_destino));
+  const sale = !!(t && NI && NI.esVirtual(t.cuenta_destino) && !NI.esVirtual(t.cuenta_origen));
+  if (!entra && !sale) { el.style.display = 'none'; el.innerHTML = ''; return; }
+  const v = entra ? t.cuenta_origen : t.cuenta_destino;
+  const porque = v === NI.EXTERNA ? 'Viene de otra cuenta tuya que no está en la app: por eso no cuenta como ingreso.'
+    : v === NI.PRESTAMO ? (entra ? 'Es plata prestada: no cuenta como ingreso.' : 'Es la devolución de un préstamo: no cuenta como gasto (el interés sí, aparte).')
+    : v === NI.ANULADO ? 'El cargo y su devolución se anulan entre sí: no cuentan como gasto ni como ingreso.'
+    : 'Salió de Mercado Pago y todavía no aparece en tus bancos.';
+  el.innerHTML = `${porque} <button class="btn sm ghost" style="margin-left:6px" onclick="_trfContarComo('${escapeHtml(t.id)}', '${entra ? 'ingreso' : 'gasto'}')">${entra ? 'Sí fue un ingreso' : 'Sí fue un gasto'}</button>`;
+  el.style.display = '';
+}
+function _trfContarComo(id, que) {
+  if (!window.NoIngresos) return;
+  const r = que === 'ingreso' ? NoIngresos.aIngreso(state, id, uid) : NoIngresos.aGasto(state, id, uid);
+  if (!r) return;
+  saveState();
+  cerrarModalTransferencia();
+  toast(que === 'ingreso' ? 'Listo: ahora cuenta como ingreso' : 'Listo: ahora cuenta como gasto. Ponle una categoría en Gastos.', 'success');
+  try { refreshVistaActiva(); } catch (e) { console.error(e); }
+}
 function _renderTablaTransferencias() {
   const card = document.getElementById('cardTransferencias');
   const tabla = document.getElementById('tablaTransferencias');
@@ -13917,11 +14528,7 @@ function _renderTablaTransferencias() {
   const list = _transferencias().slice().sort((a, b) => (b.fecha || '').localeCompare(a.fecha || ''));
   if (!list.length) { card.style.display = 'none'; return; }
   card.style.display = '';
-  const nombreCta = (cid) => {
-    if (cid === MP_TRANSITO) return 'En camino a tu banco';
-    const c = (state.config.cuentas || []).find(x => x.id === cid);
-    return c ? c.nombre : '—';
-  };
+  const nombreCta = (cid) => _nombreCuentaTrf(cid) || '—';
   tabla.innerHTML = `<thead><tr><th>Fecha</th><th>Desde</th><th>Hacia</th><th class="num">Monto</th><th>Nota</th><th></th></tr></thead><tbody>${list.map(t => `
     <tr>
       <td>${escapeHtml(t.fecha || '—')}</td>
@@ -14943,8 +15550,11 @@ function _creditosDetectados() {
   if (!window.CargosRegulares) return [];
   const rx = /PRESTAMO|PRÉSTAMO|CREDITO|CRÉDITO|LINEA DE CRED|LÍNEA DE CRÉD|HIPOTEC|DIVIDENDO|AMORTIZACION/i;
   const deudas = state.deudas || [];
-  return CargosRegulares.detectar(state).filter(c => {
+  const rxTarjeta = window.PlanFinanciero && PlanFinanciero.RX_PAGO_TARJETA;
+  return _cargosVigentes().filter(c => {
     if (c.monto < 5000 || /IMPUESTO|INTERES|COMISION/i.test(String(c.glosa || '') + ' ' + String(c.nombre || ''))) return false;
+    // El pago de una tarjeta no es la cuota de un crédito.
+    if (c.categoria === 'Pago tarjeta de crédito' || (rxTarjeta && rxTarjeta.test(String(c.glosa || '') + ' ' + String(c.nombre || '')))) return false;
     const parece = c.categoria === 'Deudas / Créditos' || rx.test(c.glosa || '') || rx.test(c.nombre || '');
     if (!parece) return false;
     // Ya hay una deuda con esa cuota → está cubierto
@@ -19380,6 +19990,7 @@ function init() {
   migrarAportesNegocioV1();
   migrarClasificacionV5();
   _mpAplicarDestinoRetiros();
+  try { reclasificarNoIngresos(); } catch (e) { console.error(e); }
   // Si el saldo calculado de Mercado Pago quedó negativo (los retiros salen
   // pero la app no conoce el saldo con que partió), se pide el saldo real una vez.
   try {

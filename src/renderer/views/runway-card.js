@@ -18,6 +18,14 @@
   function renderRunwayCard() {
     const card = document.getElementById('runwayCard');
     if (!card) return;
+    // Perfil personal: "Tu salud financiera" ya dice cuánto te alcanza (el
+    // colchón), calculado con meses completos y avisando si los bancos están
+    // atrasados. Dos tarjetas con dos cálculos distintos se contradicen.
+    const dashW = (state.config.dashboard && state.config.dashboard.widgets) || {};
+    if (typeof window.esPerfilPersonal === 'function' && window.esPerfilPersonal() && window.PlanFinanciero && dashW.salud !== false) {
+      card.style.display = 'none';
+      return;
+    }
     const cuentas = state.config.cuentas || [];
     const hayDatos = cuentas.length > 0 && cuentas.some(c => Number(c.saldo_inicial || 0) !== 0);
     const tieneVentasOGastos = (state.gastos.length > 0) || (obtenerVentas().length > 0);

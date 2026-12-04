@@ -88,6 +88,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Fintoc (bancos conectados). creds = { sk }. La secret key y los
   // link_token los ingresa el usuario y se guardan por perfil en el renderer.
   fintocTest:      (creds) => ipcRenderer.invoke('fintoc:test', creds),
+  // Estado del Link: { ok, refresh_status, last_time_refreshed } — dice si el
+  // banco se sigue actualizando o hay que reconectarlo en Fintoc.
+  fintocLink:      (args)  => ipcRenderer.invoke('fintoc:link', args),
   fintocAccounts:  (args)  => ipcRenderer.invoke('fintoc:accounts', args),
   fintocMovements: (args)  => ipcRenderer.invoke('fintoc:movements', args),
 
@@ -95,6 +98,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // El access token lo ingresa el usuario y se guarda por perfil en el renderer.
   mpTest: (creds) => ipcRenderer.invoke('mp:test', creds),
   mpSync: (args)  => ipcRenderer.invoke('mp:sync', args),
+  // Saldo real (informes de Liberaciones y de Todas las transacciones):
+  // { token, since, until, conTransacciones, pendiente } → { ok, rel, set, … }.
+  mpSaldoReal: (args) => ipcRenderer.invoke('mp:saldoReal', args),
   // Informe de retiros (activities_withdraw): { token, since, until } →
   // { ok, retiros:[{ fecha, monto, bank_account, ultimos4, … }] }.
   mpRetiros: (args) => ipcRenderer.invoke('mp:retiros', args),
