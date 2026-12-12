@@ -21,6 +21,7 @@ const fintocApi = require('./fintoc-api');
 const mercadopagoApi = require('./mercadopago-api');
 const updater = require('./updater');
 const attachments = require('./attachments');
+const autoImportGastos = require('./auto-import-gastos');
 
 function register({ getMainWindow }) {
   const win = () => getMainWindow();
@@ -91,6 +92,12 @@ function register({ getMainWindow }) {
   ipcMain.handle('app:quitAndInstallRemote', async () => updater.quitAndInstallRemote());
   // Instalación manual (bypass Squirrel.Mac, funciona sin firma de Apple)
   ipcMain.handle('app:descargarInstalarManual', async (_e, ver) => updater.descargarEInstalarManual(win(), ver));
+
+  // === Gastos automáticos (CSV semanales de una carpeta) ===
+  ipcMain.handle('gastosAuto:estado',        async ()           => autoImportGastos.estado());
+  ipcMain.handle('gastosAuto:listar',        async ()           => autoImportGastos.listar());
+  ipcMain.handle('gastosAuto:fijarNegocio',  async (_e, id)     => autoImportGastos.fijarNegocio(id));
+  ipcMain.handle('gastosAuto:elegirCarpeta', async (_e, args)   => autoImportGastos.elegirCarpeta(win(), args && args.negocio));
 
   // === Filesystem helpers ===
   ipcMain.handle('app:openEnvFolder',   async () => env.openEnvFolder());

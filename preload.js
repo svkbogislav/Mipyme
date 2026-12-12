@@ -105,6 +105,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // { ok, retiros:[{ fecha, monto, bank_account, ultimos4, … }] }.
   mpRetiros: (args) => ipcRenderer.invoke('mp:retiros', args),
 
+  // Gastos automáticos: CSV de la carpeta elegida (Control de gastos/Para Mipyme).
+  // gastosAutoEstado → { carpeta, existe, negocio }; gastosAutoListar →
+  // [{ nombre, mtimeMs, texto }] ([] si no hay carpeta); gastosAutoElegirCarpeta
+  // abre el diálogo y deja ese perfil como destino; gastosAutoFijarNegocio(id).
+  gastosAutoEstado:        ()        => ipcRenderer.invoke('gastosAuto:estado'),
+  gastosAutoListar:        ()        => ipcRenderer.invoke('gastosAuto:listar'),
+  gastosAutoFijarNegocio:  (id)      => ipcRenderer.invoke('gastosAuto:fijarNegocio', id),
+  gastosAutoElegirCarpeta: (negocio) => ipcRenderer.invoke('gastosAuto:elegirCarpeta', { negocio }),
+
   // Marca de que estamos corriendo en Electron (para el HTML lo detecte)
   isElectron: true,
   platform: process.platform,

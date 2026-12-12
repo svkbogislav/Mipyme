@@ -1930,6 +1930,11 @@
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
             Configurar
           </button>
+          <button class="btn ghost sm" data-empresa-only id="btnImportarGastos" onclick="document.getElementById('importGastosFile').click()" title="Carga el CSV de gastos de la semana (carpeta Control de gastos/Para Mipyme). No duplica lo que ya está.">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/></svg>
+            Importar gastos
+          </button>
+          <input type="file" id="importGastosFile" accept=".csv,text/csv" multiple style="display:none" onchange="importarGastosCSV(event)" />
           <button class="btn primary" onclick="abrirModalGasto()" id="btnNuevoGasto">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
             Nuevo gasto
@@ -3095,6 +3100,31 @@
           <button class="btn primary sm" onclick="sincronizarMercadoPago(false)">Sincronizar ahora</button>
         </div>
         <div style="font-size:11px; color:var(--text-muted); margin-top:6px">"Sincronizar ahora" abre la revisión para que confirmes uno por uno. La primera sincronización siempre la revisas tú; después, al abrir la app, lo nuevo se aplica solo (lote retirable en Cuentas). Mercado Pago genera el informe en segundo plano, en tramos de hasta 60 días: la primera vez puede tardar un par de minutos.</div>
+      </div>
+        </div>
+      </details>
+
+      <!-- Gastos automáticos: CSV semanales de una carpeta (Control de gastos/Para Mipyme) -->
+      <details class="config-section" id="cfgGastosAutoSection" data-empresa-only>
+        <summary>
+          <svg class="cs-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"/></svg>
+          <span class="cs-title">Gastos automáticos</span>
+          <span class="cs-hint">Carga solos los gastos de la semana que quedan en una carpeta</span>
+        </summary>
+        <div class="cs-body">
+      <div class="card" style="margin-bottom:14px">
+        <h3>Importar gastos automáticamente</h3>
+        <div class="card-sub">Al abrir la app, y al volver a ella, carga los archivos nuevos de la carpeta. No duplica: lo que ya estaba (cargado a mano o de otra forma) se reconoce.</div>
+        <div class="row" style="margin-top:12px; align-items:center">
+          <div style="flex:2; min-width:0">
+            <label>Importar gastos automáticamente desde</label>
+            <div id="gastosAutoCarpeta" style="font-size:13px; word-break:break-all">—</div>
+            <div id="gastosAutoEstado" style="font-size:11px; color:var(--text-muted); margin-top:4px"></div>
+          </div>
+          <div style="display:flex; gap:8px; flex-shrink:0">
+            <button class="btn" onclick="elegirCarpetaGastosAuto()">Elegir carpeta</button>
+          </div>
+        </div>
       </div>
         </div>
       </details>
@@ -4659,6 +4689,8 @@
 <script src="../node_modules/pdfjs-dist/legacy/build/pdf.min.js"></script>
 <script src="../src/renderer/domain/factura-pdf.js"></script>
 <script src="../src/renderer/domain/conciliacion.js"></script>
+<!-- Import de gastos categorizados (CSV semanal sacado de las cartolas). Expone window.ImportarGastos. -->
+<script src="../src/renderer/domain/importar-gastos.js"></script>
 <!-- Views (render functions extraídas del inline). Se cargan ANTES del script
      inline. Cada archivo expone window.renderXxx() — el inline DELETE su
      versión local para que la del archivo gane. Las funciones referencian
@@ -7886,6 +7918,8 @@ function cambiarGastosSubTab(tab) {
   });
   const btnNuevo = document.getElementById('btnNuevoGasto');
   if (btnNuevo) btnNuevo.style.display = tab === 'lista' ? '' : 'none';
+  const btnImportar = document.getElementById('btnImportarGastos');
+  if (btnImportar) btnImportar.style.display = tab === 'lista' ? '' : 'none';
   if (tab === 'config') {
     renderListaCategorias();
     renderListaTestCustomers();
@@ -8681,6 +8715,7 @@ function renderConfig() {
   refrescarCostosEstimadosUI();
   refrescarCacheHistoricoUI();
   if (typeof refrescarSIIUI === 'function') refrescarSIIUI();
+  refrescarGastosAutoUI();
 
   // Conexión Shopify (formulario)
   const cfg = state.config.shopify_config || {};
@@ -11084,6 +11119,189 @@ function asegurarCuentaDefault() {
 }
 function getCuenta(id)         { return Cuentas.getCuenta(state, id); }
 function getCuentaDefault()    { return Cuentas.getCuentaDefault(state); }
+
+/* =================================================================
+   IMPORTAR GASTOS (CSV semanal) — botón y carga automática
+   La lógica vive en domain/importar-gastos.js; acá solo se conecta con la
+   UI, el almacenamiento y la carpeta (src/main/auto-import-gastos.js).
+   ================================================================= */
+function _textoGastosCargados(n) {
+  return n === 1 ? '1 gasto nuevo' : `${fmtNum.format(n)} gastos nuevos`;
+}
+
+// Re-pinta la vista abierta si muestra gastos (sin mover al usuario de pestaña).
+function _repintarTrasImportarGastos() {
+  const activa = document.querySelector('.view.active');
+  const id = activa ? activa.id : '';
+  try {
+    if (id === 'view-gastos') {
+      const tab = document.querySelector('#gastosSubtabs .ana-subtab.active');
+      if (!tab || tab.dataset.gastotab === 'lista') renderGastos();
+    } else if (id === 'view-dashboard') renderDashboard();
+    else if (id === 'view-cashflow') renderCashflow();
+  } catch (e) { console.error('[importar gastos] repintar', e); }
+}
+
+// Botón "Importar gastos": uno o varios CSV al perfil abierto.
+async function importarGastosCSV(ev) {
+  const archivos = Array.from((ev.target && ev.target.files) || []);
+  ev.target.value = '';
+  if (!archivos.length) return;
+  const total = { agregados: 0, repetidos: 0, yaEstaban: 0, errores: [], categoriasNuevas: [] };
+  for (const f of archivos) {
+    try {
+      const filas = ImportarGastos.parsearCSV(await f.text());
+      const r = ImportarGastos.importarGastos(state, filas, {
+        uid,
+        buscarOCrearProveedor,
+        accountId: state.config.cuenta_default_id
+      });
+      total.agregados += r.agregados;
+      total.repetidos += r.repetidos;
+      total.yaEstaban += r.yaEstaban;
+      total.errores.push(...r.errores.map(e => `${f.name}: ${e}`));
+      r.categoriasNuevas.forEach(c => { if (!total.categoriasNuevas.includes(c)) total.categoriasNuevas.push(c); });
+    } catch (err) {
+      console.error('[importarGastosCSV]', f.name, err);
+      total.errores.push(`${f.name}: no se pudo leer (${err.message})`);
+    }
+  }
+  saveState();
+  _repintarTrasImportarGastos();
+  const partes = [_textoGastosCargados(total.agregados)];
+  if (total.repetidos + total.yaEstaban) partes.push(`${total.repetidos + total.yaEstaban} ya estaban`);
+  if (total.categoriasNuevas.length) partes.push(`categorías nuevas: ${total.categoriasNuevas.join(', ')}`);
+  if (total.errores.length) {
+    console.error('[importarGastosCSV] filas con problema:', total.errores);
+    partes.push(`${total.errores.length} ${total.errores.length === 1 ? 'fila no se pudo leer' : 'filas no se pudieron leer'}`);
+  }
+  toast('Importado: ' + partes.join(' · '), total.errores.length && !total.agregados ? 'error' : 'success');
+}
+
+function _perfilEsPersonal(id) {
+  if (id === activeBusinessId) return esPerfilPersonal();
+  try {
+    const r = Storage.loadState(id);
+    return !!(r && r.state && r.state.config && r.state.config.perfil === 'personal');
+  } catch (e) { console.error('[gastos auto] perfil', id, e); return false; }
+}
+
+// Carga automática: al abrir la app y al volver a la ventana (máximo una vez
+// cada 10 minutos). Lee los CSV de la carpeta elegida en Configuración →
+// Gastos automáticos y carga solo los archivos nuevos en el perfil de destino,
+// aunque no sea el que está abierto. Silenciosa: solo avisa si cargó algo.
+let _gastosAutoUltimo = 0;
+let _gastosAutoCorriendo = false;
+async function autoImportarGastos(forzar) {
+  const api = window.electronAPI;
+  if (!api || !api.gastosAutoListar || !window.ImportarGastos) return null;
+  if (_gastosAutoCorriendo) return null;
+  if (!forzar && Date.now() - _gastosAutoUltimo < 10 * 60 * 1000) return null;
+  _gastosAutoCorriendo = true;
+  _gastosAutoUltimo = Date.now();
+  try {
+    const cfg = await api.gastosAutoEstado();
+    if (!cfg || !cfg.carpeta || !cfg.existe) return null;
+
+    // Perfil de destino: se decide (y se guarda) aunque la carpeta aún esté
+    // vacía, para que Configuración diga desde el primer día dónde se cargan.
+    const ids = (businesses || []).map(b => b && b.id).filter(id => id && id !== MASTER_BUSINESS_ID);
+    const conocido = cfg.negocio && ids.includes(cfg.negocio);
+    const perfiles = ids.map(id => conocido ? { id } : { id, personal: _perfilEsPersonal(id) });
+    const destino = ImportarGastos.elegirPerfilDestino(cfg.negocio, perfiles, activeBusinessId);
+    if (!destino) return null;
+    if (destino.fijar) {
+      try { await api.gastosAutoFijarNegocio(destino.id); } catch (e) { console.error('[gastos auto] fijar perfil', e); }
+    }
+
+    const archivos = await api.gastosAutoListar();
+    if (!Array.isArray(archivos) || !archivos.length) return null;
+
+    // Desde acá todo es sincrónico: el perfil abierto no puede cambiar a medias.
+    const esActivo = destino.id === activeBusinessId;
+    let st = state;
+    if (!esActivo) {
+      const r = Storage.loadState(destino.id);
+      if (!r || r.corruption || !r.state) return null;
+      st = r.state;
+    }
+    const res = ImportarGastos.importarArchivosNuevos(st, archivos, {
+      uid: window.uid,
+      accountId: st.config && st.config.cuenta_default_id,
+      ahora: new Date().toISOString()
+    });
+    if (!res.archivos.length) return res;
+    if (esActivo) saveState(); else Storage.saveState(destino.id, st);
+    if (res.errores.length) console.error('[gastos auto] filas o archivos con problema:', res.errores);
+    if (res.agregados > 0) {
+      if (esActivo) _repintarTrasImportarGastos();
+      const neg = businesses.find(b => b.id === destino.id);
+      const donde = !esActivo && neg && neg.nombre ? ` en ${neg.nombre}` : '';
+      const verbo = res.agregados === 1 ? 'Se cargó' : 'Se cargaron';
+      toast(`${verbo} ${_textoGastosCargados(res.agregados)} de la semana${donde}`, 'success', 5000);
+    }
+    refrescarGastosAutoUI();
+    return res;
+  } catch (err) {
+    console.error('[gastos auto]', err);
+    return null;
+  } finally {
+    _gastosAutoCorriendo = false;
+  }
+}
+
+// Configuración → Gastos automáticos: carpeta, perfil de destino y último archivo.
+async function refrescarGastosAutoUI() {
+  const elCarpeta = document.getElementById('gastosAutoCarpeta');
+  const elEstado = document.getElementById('gastosAutoEstado');
+  if (!elCarpeta || !elEstado) return;
+  const api = window.electronAPI;
+  if (!api || !api.gastosAutoEstado) {
+    elCarpeta.textContent = '—';
+    elEstado.textContent = 'Disponible en la app de escritorio.';
+    return;
+  }
+  let cfg = null;
+  try { cfg = await api.gastosAutoEstado(); } catch (e) { console.error('[gastos auto] estado', e); }
+  if (!cfg || !cfg.carpeta) {
+    elCarpeta.textContent = 'Sin carpeta elegida';
+    elCarpeta.removeAttribute('title');
+    elEstado.textContent = 'Elige la carpeta "Control de gastos/Para Mipyme" para que los gastos de cada semana se carguen solos.';
+    return;
+  }
+  const partes = cfg.carpeta.split('/').filter(Boolean);
+  elCarpeta.textContent = (partes.length > 2 ? '…/' : '/') + partes.slice(-2).join('/');
+  elCarpeta.title = cfg.carpeta;
+  if (!cfg.existe) {
+    elEstado.textContent = 'No encuentro la carpeta. Revisa que Google Drive esté abierto o elígela de nuevo.';
+    return;
+  }
+  const lineas = [];
+  const neg = cfg.negocio && businesses.find(b => b.id === cfg.negocio);
+  if (neg) lineas.push(`Se cargan en: ${neg.nombre}`);
+  const reg = cfg.negocio === activeBusinessId && Array.isArray(state.importacionesAuto) ? state.importacionesAuto : [];
+  const ultimo = reg[reg.length - 1];
+  if (ultimo) {
+    const cuando = ultimo.at ? new Date(ultimo.at).toLocaleDateString('es-CL', { day: 'numeric', month: 'short' }) : '';
+    lineas.push(`Último archivo: ${ultimo.nombre}${cuando ? ', cargado el ' + cuando : ''}${ultimo.error ? ' · no se pudo leer' : ' · ' + _textoGastosCargados(ultimo.agregados || 0)}`);
+  } else if (cfg.negocio === activeBusinessId) {
+    lineas.push('Todavía no ha llegado ningún archivo.');
+  }
+  elEstado.textContent = lineas.join(' · ');
+}
+
+async function elegirCarpetaGastosAuto() {
+  const api = window.electronAPI;
+  if (!api || !api.gastosAutoElegirCarpeta) { toast('Esto funciona en la app de escritorio', ''); return; }
+  const negocio = activeBusinessId !== MASTER_BUSINESS_ID && !esPerfilPersonal() ? activeBusinessId : null;
+  let r = null;
+  try { r = await api.gastosAutoElegirCarpeta(negocio); } catch (e) { console.error('[gastos auto] elegir carpeta', e); }
+  if (!r || !r.ok) return;
+  await refrescarGastosAutoUI();
+  toast('Listo: los gastos de esa carpeta se van a cargar solos', 'success');
+  await autoImportarGastos(true);
+  refrescarGastosAutoUI();
+}
 
 /* =================================================================
    CONTACTOS: proveedores y clientes
@@ -20104,6 +20322,10 @@ function init() {
   setTimeout(intentarAutoSyncShopify, 1500);
   // Auto-sync de ad spend (Meta + Google) si pasó > 24h desde la última corrida
   setTimeout(intentarAutoSyncAdSpend, 3000);
+  // Gastos de la semana (Configuración → Gastos automáticos): al abrir y al
+  // volver a la ventana, máximo una vez cada 10 minutos.
+  setTimeout(() => autoImportarGastos(true), 3500);
+  window.addEventListener('focus', () => autoImportarGastos(false));
   // Análisis profundo automático los lunes (si no se corrió en los últimos 6 días)
   intentarAnalisisSemanalLunes();
   // Bancos conectados (Fintoc): sincronización automática al abrir si está
