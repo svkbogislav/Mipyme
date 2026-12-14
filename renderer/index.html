@@ -5492,7 +5492,8 @@ function renderDashboard() {
   renderChartMensual();
   renderAccountBalance();
   renderChartCategorias(resolverPeriodoChart(cfg.categoriasPeriod, periodo));
-  renderDesglose(cfg.desglosePeriod === 'period' ? periodo : cfg.desglosePeriod);
+  try { renderDesglose(cfg.desglosePeriod === 'period' ? periodo : cfg.desglosePeriod); }
+  catch (e) { console.error('[desglose]', e); }
   renderChartDiario(resolverPeriodoChart(cfg.diarioPeriod, periodo));
   renderTopProductos(resolverPeriodoChart(cfg.topProductosPeriod, periodo));
 }
@@ -7261,7 +7262,7 @@ function _dgClick(ev) {
 
 function _dgPrimerMes() {
   let min = '';
-  const ver = (f) => { const ym = ymOf(f); if (/^\d{4}-\d{2}$/.test(ym) && (!min || ym < min)) min = ym; };
+  const ver = (f) => { const ym = ymOf(String(f || '')); if (/^\d{4}-\d{2}$/.test(ym) && ym >= '2000-01' && (!min || ym < min)) min = ym; };
   const vpm = ventasPorMes();
   Object.keys(vpm).forEach(ym => { if (Number(vpm[ym])) ver(ym + '-01'); });
   (state.gastos || []).forEach(g => ver(g.fecha));
@@ -7271,7 +7272,7 @@ function _dgPrimerMes() {
 function renderDesglose(modo) {
   const card = document.getElementById('cardDesglose');
   if (!card || !window.Desglose) return;
-  if (esPerfilPersonal() || card.style.display === 'none') return;
+  if (esPerfilPersonal()) return;
   _dgModo = modo || 'm4';
   const hoyYM = nuevoMesActualYM();
   const meses = Desglose.mesesDelModo(_dgModo, hoyYM, _dgPrimerMes());
@@ -7374,7 +7375,7 @@ function renderDesglose(modo) {
   html += filaPlana('dg-total', `<span style="color:${gColor}">= Ganancia del negocio</span>`, r.ganancia, V > 0 ? `margen ${fmtPct.format(r.ganancia.total / V)}` : '');
 
   // Lo que sacaste
-  const etqRet = `<span class="dg-dot" style="background:${AK.profit}"></span>− Lo que sacaste para ti<span class="dg-desc">Traspasos de la caja a cuentas que no suman (ej. Prestamos SVK)</span>`;
+  const etqRet = `<span class="dg-dot" style="background:${AK.profit}"></span>− Lo que sacaste para ti<span class="dg-desc">Traspasos de la caja a cuentas que no suman (ej. tu cuenta personal)</span>`;
   if (r.retiros.movimientos.length) {
     html += filaClick('r', 'dg-grupo', etqRet, r.retiros, pct(r.retiros.total));
     if (_dgAbiertos.has('r')) {
@@ -7404,7 +7405,7 @@ function renderDesglose(modo) {
     }
   } catch (e) { /* sin config de comisiones */ }
   notas.push('"Lo que quedó" es la ganancia menos lo que sacaste; no calza con el saldo si pagaste gastos desde cuentas que no suman.');
-  if (meses.includes(hoyYM)) notas.push('* Mes en curso, hasta hoy.');
+  if (meses.includes(hoyYM)) notas.push('* Mes en curso: incluye lo ya anotado para este mes, igual que las tarjetas de arriba.');
   notas.push('Toca una fila para ver el detalle.');
   const nota = document.getElementById('desgloseNota');
   if (nota) nota.textContent = notas.join(' ');

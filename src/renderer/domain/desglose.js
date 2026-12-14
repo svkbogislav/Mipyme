@@ -20,14 +20,19 @@
     { key: 'comisiones', nombre: 'Comisiones', desc: 'Mercado Pago, Shopify y banco', siempre: true,
       re: /comisi|bancari|\bbanco\b/i },
     { key: 'publicidad', nombre: 'Publicidad', desc: 'Meta Ads y otros anuncios', siempre: true,
-      re: /publicidad|marketing|anuncio|\bads?\b|meta|instagram|facebook|google ads/i },
+      re: /publicidad|marketing|anuncio|\bads?\b|\bmeta\b|instagram|facebook|google ads/i },
     { key: 'plataformas', nombre: 'Plataformas y software', desc: 'Tienda, servidor, apps y bots', siempre: true,
       re: /plataforma|software|\bapps?\b|suscripci|hosting|internet|telefon|dominio/i },
     { key: 'operacion', nombre: 'Operación', desc: 'Operadores, bencina, insumos, bodega, despachos', siempre: true,
       re: /operaci|transporte|bencina|combustible|movilizaci|insumo|despacho|log[ií]stic|bodega|reparaci|mantenci|inventario|mercader|proveedores|sueldo|honorario|operador|arriendo|alimentaci|servicios b[aá]sicos|courier|flete/i },
     { key: 'impuestos', nombre: 'Impuestos y contador', desc: 'IVA, SII, contador', siempre: false,
-      re: /impuesto|\biva\b|contador|tesorer|\bsii\b/i },
+      re: /impuesto|\biva\b|contador|contab|tesorer|\bsii\b/i },
   ];
+
+  // Orden en que se prueban las categorías: "Impuestos y contador" va antes
+  // que "Operación" para que "Honorarios contador" no quede como operación.
+  const ORDEN_MATCH = ['comisiones', 'publicidad', 'plataformas', 'impuestos', 'operacion']
+    .map(k => GRUPOS.find(gr => gr.key === k));
 
   const TIPOS_LIQUIDOS_DEF = new Set(['caja', 'banco', 'webpay', 'mercadopago', 'stripe', 'otro']);
 
@@ -41,7 +46,7 @@
     if (g && g.auto_estimado && String(g.auto_estimado).indexOf('comision') === 0) return 'comisiones';
     if (g && g.auto_estimado === 'iva') return 'impuestos';
     const cat = String((g && g.categoria) || '');
-    for (const gr of GRUPOS) if (gr.re.test(cat)) return gr.key;
+    for (const gr of ORDEN_MATCH) if (gr.re.test(cat)) return gr.key;
     return 'cat:' + (cat.trim() || 'Sin categoría');
   }
 
@@ -64,7 +69,7 @@
     const hy = Number(hastaYM.slice(0, 4)), hm = Number(hastaYM.slice(5, 7));
     let guard = 0;
     while ((y < hy || (y === hy && m <= hm)) && guard++ < 600) {
-      out.push(`${y}-${String(m).padStart(2, '0')}`);
+      out.push(`${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`);
       m++; if (m > 12) { m = 1; y++; }
     }
     return out;
@@ -81,7 +86,13 @@
       return mesesEntre(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`, hoyYM);
     }
     if (modo === 'ytd') return mesesEntre(`${hoyYM.slice(0, 4)}-01`, hoyYM);
-    if (modo === 'all') return mesesEntre(primerYM && primerYM <= hoyYM ? primerYM : hoyYM, hoyYM);
+    if (modo === 'all') {
+      const d = new Date(Number(hoyYM.slice(0, 4)), Number(hoyYM.slice(5, 7)) - 120, 1);
+      const piso = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+      let desde = /^\d{4}-\d{2}$/.test(String(primerYM || '')) && primerYM >= '2000-01' && primerYM <= hoyYM ? primerYM : hoyYM;
+      if (desde < piso) desde = piso;
+      return mesesEntre(desde, hoyYM);
+    }
     if (/^\d{4}-\d{2}$/.test(String(modo || ''))) return [modo];
     return mesesEntre(hoyYM, hoyYM);
   }
@@ -100,11 +111,15 @@
     const state = (opts && opts.state) || {};
     const meses = (opts && opts.meses) || [];
     const vpm = (opts && opts.ventasPorMes) || {};
-    const hoyYMD = (opts && opts.hoyYMD) || '9999-12-31';
     const setMeses = new Set(meses);
+    // Mismo criterio que las tarjetas de Ingresos/Costos y el flujo de caja:
+    // cuenta todo lo anotado en el mes, también lo fechado más adelante en el
+    // mes en curso (IVA y comisiones a fin de mes, gastos recurrentes). Si se
+    // cortara en "hoy" solo los costos, la ganancia del mes saldría inflada.
+    // (opts.hoyYMD se acepta pero ya no filtra.)
     const dentro = (fecha) => {
       const f = String(fecha || '').slice(0, 10);
-      return !!f && setMeses.has(ymOf(f)) && f <= hoyYMD;
+      return !!f && setMeses.has(ymOf(f));
     };
     const fila = (extra) => Object.assign({ porMes: vacioPorMes(meses), total: 0 }, extra || {});
 
@@ -128,20 +143,20 @@
     ventas.detalle = manual.items.length ? [tienda, manual] : [tienda];
 
     // ---- Costos por grupo → proveedor → cargos ------------------------------
-    const grupos = {};
-    GRUPOS.forEach(gr => { grupos[gr.key] = fila({ key: gr.key, nombre: gr.nombre, desc: gr.desc, siempre: gr.siempre, proveedores: {} }); });
+    const grupos = Object.create(null);
+    GRUPOS.forEach(gr => { grupos[gr.key] = fila({ key: gr.key, nombre: gr.nombre, desc: gr.desc, siempre: gr.siempre, proveedores: Object.create(null) }); });
     ((state.gastos) || []).forEach(g => {
       if (!dentro(g.fecha)) return;
       const monto = Number(g.monto || 0);
       if (!monto) return;
       const key = grupoDeGasto(g);
       if (!grupos[key]) {
-        grupos[key] = fila({ key, nombre: key.slice(4), desc: '', siempre: false, proveedores: {} });
+        grupos[key] = fila({ key, nombre: key.slice(4), desc: '', siempre: false, proveedores: Object.create(null) });
       }
       const gr = grupos[key];
       const nombreProv = proveedorDeGasto(g);
       const pk = norm(nombreProv);
-      if (!gr.proveedores[pk]) gr.proveedores[pk] = fila({ nombre: nombreProv, categorias: {}, cargos: [] });
+      if (!gr.proveedores[pk]) gr.proveedores[pk] = fila({ nombre: nombreProv, categorias: Object.create(null), cargos: [] });
       const pv = gr.proveedores[pk];
       const ym = ymOf(g.fecha);
       sumar(gr, ym, monto);
@@ -157,7 +172,7 @@
     const otros = Object.keys(grupos).filter(k => k.indexOf('cat:') === 0).map(k => grupos[k])
       .sort((a, b) => b.total - a.total);
     const listaGrupos = fijos.concat(otros)
-      .filter(gr => gr.siempre || Math.round(gr.total) !== 0)
+      .filter(gr => gr.siempre || meses.some(ym => Math.round(gr.porMes[ym]) !== 0))
       .map(gr => {
         const provs = Object.values(gr.proveedores).sort((a, b) => b.total - a.total);
         provs.forEach(p => {
@@ -175,7 +190,7 @@
 
     // ---- Lo que sacaste: traspasos de la caja a cuentas que no suman --------
     const liquidos = (typeof window !== 'undefined' && window.Cuentas && window.Cuentas.TIPOS_LIQUIDOS) || TIPOS_LIQUIDOS_DEF;
-    const cuentas = {};
+    const cuentas = Object.create(null);
     (((state.config) || {}).cuentas || []).forEach(c => { cuentas[c.id] = c; });
     const esCaja = (c) => !!c && liquidos.has(c.tipo) && !c.excluir_del_total && !c.otra_entidad;
     const esTarjeta = (c) => !!c && c.tipo === 'tarjeta';
