@@ -453,6 +453,28 @@
     .dash-widgets { grid-template-columns: 1fr; }
     .dash-widget.half { grid-column: 1 / -1; }
   }
+  /* "En qué se va la plata" — cascada por mes que se abre por proveedor y cargos */
+  .dg-wrap { overflow-x: auto; margin: 0 -4px; }
+  .dg-tbl { min-width: 520px; }
+  .dg-tbl th, .dg-tbl td { padding: 7px 10px; white-space: nowrap; }
+  .dg-tbl th:first-child, .dg-tbl td:first-child { position: sticky; left: 0; z-index: 1; background: var(--surface); white-space: normal; min-width: 200px; }
+  .dg-tbl tr.dg-click { cursor: pointer; }
+  .dg-tbl tr.dg-click:hover td { background: var(--surface-2); }
+  .dg-tbl tr.dg-grupo td:first-child { font-weight: 600; }
+  .dg-tbl tr.dg-total td { font-weight: 700; border-top: 2px solid var(--border); }
+  .dg-tbl tr.dg-sub td { font-size: 12px; }
+  .dg-tbl tr.dg-sub td:first-child { padding-left: 30px; }
+  .dg-tbl tr.dg-cargo td { font-size: 11.5px; color: var(--text-muted); padding-top: 4px; padding-bottom: 4px; border-bottom-style: dashed; }
+  .dg-tbl tr.dg-cargo td:first-child { padding-left: 50px; }
+  .dg-tbl td.dg-pct { color: var(--text-muted); font-size: 12px; }
+  .dg-caret { display: inline-block; width: 12px; color: var(--text-muted); font-size: 10px; transition: transform .15s; }
+  .dg-open > td .dg-caret { transform: rotate(90deg); }
+  .dg-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .dg-desc { display: block; font-size: 11px; font-weight: 400; color: var(--text-muted); margin-top: 1px; }
+  .dg-bar { display: flex; height: 14px; border-radius: 7px; overflow: hidden; background: var(--surface-2); }
+  .dg-bar > span { display: block; height: 100%; }
+  .dg-leg { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; margin: 8px 0 14px; color: var(--text); }
+  .dg-leg b { font-variant-numeric: tabular-nums; }
   /* KPI grid wrapper: sin background propio (es full-width pero no es card) */
   #kpiGridWidget { background: transparent; padding: 0; border: none; box-shadow: none; }
 
@@ -1312,6 +1334,28 @@
             <div id="cashFlowSidePanel" class="cash-flow-side"></div>
           </div>
       </div><!-- /cardChartMensual -->
+
+      <!-- En qué se va la plata (full-width, solo negocio) -->
+      <div class="card dash-widget full" data-widget-key="desglose" data-empresa-only id="cardDesglose">
+          <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:8px; margin-bottom:12px; flex-wrap:wrap">
+            <div>
+              <h3 style="margin:0">En qué se va la plata</h3>
+              <div id="desgloseSub" style="font-size:12px; color:var(--text-muted); margin-top:2px">Lo que vendiste, en qué se fue y lo que quedó</div>
+            </div>
+            <select id="selDesglosePeriod" style="width:auto; min-width:140px; font-size:12px; padding:4px 8px" onchange="actualizarConfigDashboard('desglosePeriod', this.value)">
+              <option value="m3">Últimos 3 meses</option>
+              <option value="m4">Últimos 4 meses</option>
+              <option value="m6">Últimos 6 meses</option>
+              <option value="m12">Últimos 12 meses</option>
+              <option value="ytd">Este año</option>
+              <option value="all">Todo el tiempo</option>
+              <option value="period">Seguir filtro de arriba</option>
+            </select>
+          </div>
+          <div id="desgloseBarra"></div>
+          <div id="desgloseTabla" class="dg-wrap" onclick="_dgClick(event)"></div>
+          <div id="desgloseNota" style="font-size:11px; color:var(--text-muted); margin-top:10px; line-height:1.5"></div>
+      </div><!-- /cardDesglose -->
 
       <!-- Account Balance (half-width) -->
       <div class="card dash-widget half" data-widget-key="accountBalance" id="cardAccountBalance">
@@ -4673,6 +4717,7 @@
 <script src="../src/renderer/domain/cobros.js"></script>
 <script src="../src/renderer/domain/cuentas.js"></script>
 <script src="../src/renderer/domain/runway.js"></script>
+<script src="../src/renderer/domain/desglose.js"></script>
 <script src="../src/renderer/domain/categorias.js"></script>
 <script src="../src/renderer/domain/reportes.js"></script>
 <script src="../src/renderer/domain/giros-sii.js"></script>
@@ -5447,6 +5492,7 @@ function renderDashboard() {
   renderChartMensual();
   renderAccountBalance();
   renderChartCategorias(resolverPeriodoChart(cfg.categoriasPeriod, periodo));
+  renderDesglose(cfg.desglosePeriod === 'period' ? periodo : cfg.desglosePeriod);
   renderChartDiario(resolverPeriodoChart(cfg.diarioPeriod, periodo));
   renderTopProductos(resolverPeriodoChart(cfg.topProductosPeriod, periodo));
 }
@@ -5991,6 +6037,7 @@ function aplicarConfigDashboardUI() {
   set('selCategoriasPeriod', cfg.categoriasPeriod);
   set('selDiarioPeriod', cfg.diarioPeriod !== undefined ? String(cfg.diarioPeriod) : '30');
   set('selTopProductosPeriod', cfg.topProductosPeriod);
+  set('selDesglosePeriod', cfg.desglosePeriod);
   const chk = document.getElementById('chkMensualYoY');
   if (chk) chk.checked = !!cfg.mensualYoY;
 
@@ -6001,6 +6048,7 @@ function aplicarConfigDashboardUI() {
   setShow('cardChartMensual', w.chartMensual !== false);
   setShow('cardAccountBalance', w.accountBalance !== false);
   setShow('cardChartCategorias', w.chartCategorias !== false);
+  setShow('cardDesglose', w.desglose !== false);
   setShow('cardChartDiario', w.chartDiario !== false);
   setShow('cardTopProductos', w.topProductos !== false);
   // KPIs widget (wrapper full-width)
@@ -6022,6 +6070,7 @@ const DASHBOARD_WIDGETS = [
   { key: 'salud',           label: 'Tu salud financiera', width: 'full', desc: 'Diagnóstico y qué hacer ahora (modo personal)' },
   { key: 'kpis',            label: 'KPIs',              width: 'full', desc: '4 tarjetas: ingresos, gastos, neto, cantidad' },
   { key: 'chartMensual',    label: 'Flujo de caja',     width: 'full', desc: 'Ingresos / Gastos / Ganancia por mes' },
+  { key: 'desglose',        label: 'En qué se va la plata', width: 'full', desc: 'Ventas, costos por proveedor, ganancia y lo que sacaste, mes a mes (solo negocio)', soloEmpresa: true },
   { key: 'accountBalance',  label: 'Saldo por cuenta',  width: 'half', desc: 'Saldo actual de cada cuenta' },
   { key: 'chartCategorias', label: 'Gastos por categoría', width: 'half', desc: 'Donut con leyenda y %' },
   { key: 'chartDiario',     label: 'Ventas por día',    labelPersonal: 'Ingresos por día', width: 'half', desc: 'Pulso diario de ingresos' },
@@ -6903,10 +6952,12 @@ function getDashCfg() {
   if (d.diarioPeriod === undefined || d.diarioPeriod === 30 || d.diarioPeriod === '30') d.diarioPeriod = 'period';
   if (d.topProductosPeriod === undefined) d.topProductosPeriod = 'period';
   if (d.categoriasPeriod === undefined) d.categoriasPeriod = 'period';
+  if (d.desglosePeriod === undefined) d.desglosePeriod = 'm4';
   if (!d.widgets) d.widgets = { kpis: true, chartMensual: true, accountBalance: true, chartCategorias: true, chartDiario: true, topProductos: true, runway: true };
   if (d.widgets.accountBalance === undefined) d.widgets.accountBalance = true;
   if (d.widgets.runway === undefined) d.widgets.runway = true;
   if (d.widgets.salud === undefined) d.widgets.salud = true;
+  if (d.widgets.desglose === undefined) d.widgets.desglose = true;
   if (!d.widgetOrder || !Array.isArray(d.widgetOrder) || d.widgetOrder.length === 0) {
     d.widgetOrder = (typeof DEFAULT_WIDGET_ORDER !== 'undefined') ? DEFAULT_WIDGET_ORDER.slice() : [];
   }
@@ -6915,6 +6966,11 @@ function getDashCfg() {
   if (!d.widgetOrder.includes('salud')) {
     const i = d.widgetOrder.indexOf('runway');
     d.widgetOrder.splice(i >= 0 ? i + 1 : 0, 0, 'salud');
+  }
+  // Widget "desglose" nuevo (v1.0.191): justo después del flujo de caja.
+  if (!d.widgetOrder.includes('desglose')) {
+    const i = d.widgetOrder.indexOf('chartMensual');
+    d.widgetOrder.splice(i >= 0 ? i + 1 : d.widgetOrder.length, 0, 'desglose');
   }
   return d;
 }
@@ -7179,6 +7235,179 @@ function _fechaGastoClasif(id, fecha) {
   _clasifCambios++;
   saveState();
   toast(`Listo: ${_fechaCorta(fecha)}`, 'success');
+}
+
+/* =================================================================
+   EN QUÉ SE VA LA PLATA (solo negocio)
+   -----------------------------------------------------------------
+   Cascada por mes: Ventas − costos por grupo = Ganancia − lo que
+   sacaste = Lo que quedó. El cálculo vive en src/renderer/domain/
+   desglose.js (Desglose). Cada fila de costos se abre por proveedor y
+   cada proveedor por sus cargos (se recuerda qué está abierto).
+   ================================================================= */
+const _dgAbiertos = new Set();
+let _dgModo = 'm4';
+const _DG_COLORES = { comisiones: '#F5C26B', publicidad: '#EF7B85', plataformas: '#7BBFD4', operacion: '#E89C5C', impuestos: '#A786D9' };
+const _DG_OTROS = ['#9CA3AF', '#5BA8A0', '#D9A4C5', '#7BA86F', '#5C7CB5'];
+const _DG_MAX_CARGOS = 40;
+
+function _dgClick(ev) {
+  const tr = ev.target && ev.target.closest && ev.target.closest('tr[data-dg]');
+  if (!tr) return;
+  const k = tr.getAttribute('data-dg');
+  if (_dgAbiertos.has(k)) _dgAbiertos.delete(k); else _dgAbiertos.add(k);
+  renderDesglose(_dgModo);
+}
+
+function _dgPrimerMes() {
+  let min = '';
+  const ver = (f) => { const ym = ymOf(f); if (/^\d{4}-\d{2}$/.test(ym) && (!min || ym < min)) min = ym; };
+  const vpm = ventasPorMes();
+  Object.keys(vpm).forEach(ym => { if (Number(vpm[ym])) ver(ym + '-01'); });
+  (state.gastos || []).forEach(g => ver(g.fecha));
+  return min;
+}
+
+function renderDesglose(modo) {
+  const card = document.getElementById('cardDesglose');
+  if (!card || !window.Desglose) return;
+  if (esPerfilPersonal() || card.style.display === 'none') return;
+  _dgModo = modo || 'm4';
+  const hoyYM = nuevoMesActualYM();
+  const meses = Desglose.mesesDelModo(_dgModo, hoyYM, _dgPrimerMes());
+  const r = Desglose.calcular({ state, ventasPorMes: ventasPorMes(), meses, hoyYMD: _hoyLocalYMD() });
+  const V = r.ventas.total;
+  const varios = meses.length > 1;
+  const multiAnio = meses.length && meses[0].slice(0, 4) !== meses[meses.length - 1].slice(0, 4);
+  const nomMes = (ym) => {
+    const t = new Date(ym + '-02T12:00:00').toLocaleDateString('es-CL', { month: 'short' }).replace('.', '');
+    return t.charAt(0).toUpperCase() + t.slice(1) + (multiAnio ? ` ${ym.slice(2, 4)}` : '') + (ym === hoyYM ? '*' : '');
+  };
+  const nomMesLargo = (ym) => new Date(ym + '-02T12:00:00').toLocaleDateString('es-CL', { month: 'long', year: 'numeric' });
+  const monto = (x) => Math.round(x) === 0 ? '<span style="color:var(--text-muted)">—</span>' : _clpS(Math.round(x));
+  const pct = (x) => V > 0 && Math.round(x) !== 0 ? fmtPct.format(x / V) : '';
+  const colorDe = (gr, i) => _DG_COLORES[gr.key] || _DG_OTROS[i % _DG_OTROS.length];
+
+  // ---- Subtítulo: período + lectura en una frase ----
+  const sub = document.getElementById('desgloseSub');
+  const rango = meses.length > 1
+    ? `${nomMesLargo(meses[0]).replace(/ de \d{4}$/, multiAnio ? '$&' : '')} a ${nomMesLargo(meses[meses.length - 1])}`
+    : nomMesLargo(meses[0] || hoyYM);
+  let frase = '';
+  if (V > 0) {
+    const g1000 = Math.round(r.ganancia.total / V * 1000);
+    frase = g1000 >= 0
+      ? ` · de cada $1.000 que vendiste, te quedaron $${fmtNum.format(g1000)} de ganancia`
+      : ` · gastaste $${fmtNum.format(-g1000)} más por cada $1.000 que vendiste`;
+  }
+  if (sub) sub.textContent = rango.charAt(0).toUpperCase() + rango.slice(1) + frase;
+
+  // ---- Barra: cómo se reparte cada peso vendido ----
+  const barra = document.getElementById('desgloseBarra');
+  const segs = r.grupos.map((gr, i) => ({ nombre: gr.nombre, v: gr.total, color: colorDe(gr, i) })).filter(s => s.v > 0);
+  if (r.ganancia.total > 0) segs.push({ nombre: 'Ganancia', v: r.ganancia.total, color: AK.income });
+  const base = Math.max(V, segs.reduce((s, x) => s + x.v, 0)) || 1;
+  if (barra) {
+    barra.innerHTML = (V > 0 || segs.length) ? `
+      <div class="dg-bar" title="Cómo se reparte lo que vendiste">${segs.map(s => `<span style="width:${(s.v / base * 100).toFixed(2)}%; background:${s.color}" title="${escapeHtml(s.nombre)}: ${clp(s.v)}"></span>`).join('')}</div>
+      <div class="dg-leg">${segs.map(s => `<span><span class="dg-dot" style="background:${s.color}"></span>${escapeHtml(s.nombre)} <b>${clp(s.v)}</b>${V > 0 ? ` <span style="color:var(--text-muted)">${fmtPct.format(s.v / V)}</span>` : ''}</span>`).join('')}</div>` : '';
+  }
+
+  // ---- Tabla ----
+  const celdas = (fila) => meses.map(ym => `<td class="num">${monto(fila.porMes[ym])}</td>`).join('')
+    + (varios ? `<td class="num"><strong>${monto(fila.total)}</strong></td>` : '');
+  const caret = () => '<span class="dg-caret">▶</span> ';
+  const filaClick = (k, cls, etiqueta, fila, pctTxt) => `
+    <tr class="dg-click ${cls}${_dgAbiertos.has(k) ? ' dg-open' : ''}" data-dg="${escapeHtml(k)}">
+      <td>${caret()}${etiqueta}</td>${celdas(fila)}<td class="num dg-pct">${pctTxt}</td>
+    </tr>`;
+  const filaPlana = (cls, etiqueta, fila, pctTxt) => `
+    <tr class="${cls}"><td>${etiqueta}</td>${celdas(fila)}<td class="num dg-pct">${pctTxt}</td></tr>`;
+  const filasCargos = (cargos, conCategoria) => {
+    const lista = cargos.slice(0, _DG_MAX_CARGOS).map(c => {
+      const ym = ymOf(c.fecha);
+      const texto = [_fechaCorta(c.fecha), c.descripcion, conCategoria && c.categoria ? `(${c.categoria})` : ''].filter(Boolean).join(' · ');
+      return `<tr class="dg-cargo"><td title="${escapeHtml(texto)}">${escapeHtml(texto.length > 70 ? texto.slice(0, 68) + '…' : texto)}</td>`
+        + meses.map(m => `<td class="num">${m === ym ? _clpS(Math.round(c.monto)) : ''}</td>`).join('')
+        + (varios ? `<td class="num">${_clpS(Math.round(c.monto))}</td>` : '') + '<td></td></tr>';
+    }).join('');
+    const resto = cargos.length - _DG_MAX_CARGOS;
+    return lista + (resto > 0 ? `<tr class="dg-cargo"><td colspan="${meses.length + (varios ? 2 : 1)}">y ${resto} cargo${resto === 1 ? '' : 's'} más (míralos en Gastos)</td></tr>` : '');
+  };
+
+  let html = `<table class="dg-tbl"><thead><tr><th></th>${meses.map(ym => `<th class="num">${nomMes(ym)}</th>`).join('')}${varios ? '<th class="num">Total</th>' : ''}<th class="num">% ventas</th></tr></thead><tbody>`;
+
+  // Ventas
+  html += filaClick('v', 'dg-grupo', `<span class="dg-dot" style="background:${AK.income}"></span>Ventas`, r.ventas, V > 0 ? '100%' : '');
+  if (_dgAbiertos.has('v')) {
+    r.ventas.detalle.forEach(d => {
+      if (d.items && d.items.length) {
+        const k = 'v:' + d.key;
+        html += filaClick(k, 'dg-sub', escapeHtml(d.nombre), d, pct(d.total));
+        if (_dgAbiertos.has(k)) html += filasCargos(d.items, false);
+      } else {
+        html += filaPlana('dg-sub', escapeHtml(d.nombre), d, pct(d.total));
+      }
+    });
+  }
+
+  // Costos por grupo
+  r.grupos.forEach((gr, i) => {
+    const k = 'g:' + gr.key;
+    const etiqueta = `<span class="dg-dot" style="background:${colorDe(gr, i)}"></span>− ${escapeHtml(gr.nombre)}${gr.desc ? `<span class="dg-desc">${escapeHtml(gr.desc)}</span>` : ''}`;
+    if (!gr.proveedores.length) {
+      html += filaPlana('dg-grupo', etiqueta + '<span class="dg-desc">Sin gastos anotados en estos meses</span>', gr, '');
+      return;
+    }
+    html += filaClick(k, 'dg-grupo', etiqueta, gr, pct(gr.total));
+    if (!_dgAbiertos.has(k)) return;
+    gr.proveedores.forEach(pv => {
+      const kp = 'p:' + gr.key + '|' + pv.nombre.toLowerCase();
+      const cats = pv.categorias.length && gr.key.indexOf('cat:') !== 0 ? `<span class="dg-desc">${escapeHtml(pv.categorias.join(', '))} · ${pv.cargos.length} cargo${pv.cargos.length === 1 ? '' : 's'}</span>` : `<span class="dg-desc">${pv.cargos.length} cargo${pv.cargos.length === 1 ? '' : 's'}</span>`;
+      html += filaClick(kp, 'dg-sub', escapeHtml(pv.nombre) + cats, pv, pct(pv.total));
+      if (_dgAbiertos.has(kp)) html += filasCargos(pv.cargos, gr.key === 'operacion' || gr.key === 'impuestos');
+    });
+  });
+
+  // Ganancia
+  const gColor = r.ganancia.total >= 0 ? 'var(--success-text)' : 'var(--danger-text)';
+  html += filaPlana('dg-total', `<span style="color:${gColor}">= Ganancia del negocio</span>`, r.ganancia, V > 0 ? `margen ${fmtPct.format(r.ganancia.total / V)}` : '');
+
+  // Lo que sacaste
+  const etqRet = `<span class="dg-dot" style="background:${AK.profit}"></span>− Lo que sacaste para ti<span class="dg-desc">Traspasos de la caja a cuentas que no suman (ej. Prestamos SVK)</span>`;
+  if (r.retiros.movimientos.length) {
+    html += filaClick('r', 'dg-grupo', etqRet, r.retiros, pct(r.retiros.total));
+    if (_dgAbiertos.has('r')) {
+      html += filasCargos(r.retiros.movimientos.map(m => ({
+        fecha: m.fecha, monto: m.monto,
+        descripcion: `${m.desde} → ${m.hacia}${m.nota ? ' · ' + m.nota : ''}`
+      })), false);
+    }
+  } else {
+    html += filaPlana('dg-grupo', etqRet, r.retiros, '');
+  }
+
+  // Lo que quedó
+  const qColor = r.quedo.total >= 0 ? 'var(--text)' : 'var(--danger-text)';
+  html += filaPlana('dg-total', `<span style="color:${qColor}">= Lo que quedó en la caja</span>`, r.quedo, pct(r.quedo.total));
+  html += '</tbody></table>';
+  const tabla = document.getElementById('desgloseTabla');
+  if (tabla) tabla.innerHTML = html;
+
+  // ---- Nota al pie ----
+  const notas = [];
+  try {
+    const ce = _cfgCostosEstimados();
+    if (ce.comision.activo) {
+      const p = (x) => String(Number(x) || 0).replace('.', ',') + '%';
+      notas.push(`Las comisiones de venta las estima Mipyme: ${p(ce.comision.mp.pct)} Mercado Pago + ${p(ce.comision.base.pct)} Shopify (Configuración → Comisiones e impuestos automáticos).`);
+    }
+  } catch (e) { /* sin config de comisiones */ }
+  notas.push('"Lo que quedó" es la ganancia menos lo que sacaste; no calza con el saldo si pagaste gastos desde cuentas que no suman.');
+  if (meses.includes(hoyYM)) notas.push('* Mes en curso, hasta hoy.');
+  notas.push('Toca una fila para ver el detalle.');
+  const nota = document.getElementById('desgloseNota');
+  if (nota) nota.textContent = notas.join(' ');
 }
 
 function renderChartCategorias(periodo) {
