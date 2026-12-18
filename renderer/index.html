@@ -7628,7 +7628,9 @@ function _agruparCuentas(detalles) {
 }
 // "según el banco · hace 2 h" para cuentas conectadas.
 function _saldoBancoNota(c) {
-  if ((c.saldo_banco === undefined || c.saldo_banco === null) && c.saldo_estimado) return 'Mínimo estimado · escribe el saldo real en Configuración → Mercado Pago';
+  // Sin Mercado Pago conectado, el cuadro "Ajustar saldo" de Configuración no
+  // aparece: el saldo se corrige editando la cuenta.
+  if ((c.saldo_banco === undefined || c.saldo_banco === null) && c.saldo_estimado) return _mpCfg().token ? 'Mínimo estimado · escribe el saldo real en Configuración → Mercado Pago' : 'Mínimo estimado · corrige el saldo inicial en Editar';
   // Tarjeta registrada a mano: se dice de qué día es lo que se debe.
   if ((c.saldo_banco === undefined || c.saldo_banco === null) && c.tipo === 'tarjeta' && c.saldo_at && window.SaldoReal) return `Lo que debes, actualizado el ${SaldoReal.fechaCorta(String(c.saldo_at).slice(0, 10), _hoyLocalYMD())}`;
   if (c.saldo_banco === undefined || c.saldo_banco === null) return '';
@@ -13993,18 +13995,43 @@ async function _mpLeerLiberaciones(r, cuentaId, av) {
 // movimientos desde cierta fecha (sin saldo de partida), el saldo calculado
 // puede bajar de cero: se fija el saldo inicial en el mínimo que lo evita y
 // se marca como estimado hasta que el usuario escriba el saldo real.
+//
+// Solo aplica a una cuenta que de verdad recibe lo de Mercado Pago (conectado
+// o con movimientos traídos de ahí). La cuenta queda elegida como "de Mercado
+// Pago" con solo abrir esa sección de Configuración, y en una cuenta de banco
+// común el piso borraba los gastos y los traspasos del saldo.
+function _mpCuentaTieneMovsMP(cuentaId) {
+  const def = state.config.cuenta_default_id;
+  return (state.gastos || []).some(g => g.mp_id && (g.account_id || def) === cuentaId)
+    || (state.ventasManuales || []).some(v => (v.mp_id || v.origen === 'mercadopago') && v.account_id === cuentaId);
+}
 function _mpEstimarPiso(cuentaId) {
   const cta = (state.config.cuentas || []).find(c => c.id === cuentaId);
   if (!cta || cta.saldo_banco !== undefined || cta.saldo_ajustado_manual) return false;
+  if (!_mpCfg().token && !_mpCuentaTieneMovsMP(cuentaId)) return false;
   const desdeYM = cta.saldo_inicial_mes || state.config.mesInicial || '0000-00';
   const hoy = new Date(); const hoyYMD = `${hoy.getFullYear()}-${String(hoy.getMonth() + 1).padStart(2, '0')}-${String(hoy.getDate()).padStart(2, '0')}`;
   const vale = (f) => { const d = String(f || '').slice(0, 10); return d && d <= hoyYMD && d.slice(0, 7) >= desdeYM; };
   const movs = [];
+  // Ventas de Shopify: si esta es la cuenta de depósito, calcularSaldoCuenta
+  // las suma por mes; acá entran el día 1 de cada mes, como allá. Sin esto el
+  // piso veía solo las salidas y subía el saldo inicial hasta anularlas.
+  const depositoId = Cuentas.getCuentaDepositoVentasId(state);
+  if (cuentaId === depositoId) {
+    const manuales = {};
+    (state.ventasManuales || []).forEach(v => { const ym = String(v.fecha || '').slice(0, 7); if (ym) manuales[ym] = (manuales[ym] || 0) + Number(v.monto || 0); });
+    Object.entries(ventasPorMes() || {}).forEach(([ym, monto]) => {
+      const neto = Number(monto || 0) - (manuales[ym] || 0);
+      if (neto && vale(ym + '-01')) movs.push([ym + '-01', neto]);
+    });
+  }
   (state.gastos || []).forEach(g => { if (g.auto_estimado === 'iva') return; if ((g.account_id || state.config.cuenta_default_id) === cuentaId && vale(g.fecha)) movs.push([g.fecha, -Number(g.monto || 0)]); });
-  (state.ventasManuales || []).forEach(v => { if (v.account_id === cuentaId && vale(v.fecha)) movs.push([v.fecha, Number(v.monto || 0)]); });
+  // Venta manual sin cuenta: va a la de depósito, igual que en calcularSaldoCuenta.
+  (state.ventasManuales || []).forEach(v => { if ((v.account_id || depositoId) === cuentaId && vale(v.fecha)) movs.push([v.fecha, Number(v.monto || 0)]); });
   (state.cobros || []).forEach(c => (c.pagos || []).forEach(p => { if ((p.account_id || state.config.cuenta_default_id) === cuentaId && vale(p.fecha)) movs.push([p.fecha, Number(p.monto || 0)]); }));
   (state.transferencias || []).forEach(t => { if (!vale(t.fecha)) return; if (t.cuenta_origen === cuentaId) movs.push([t.fecha, -Number(t.monto || 0)]); if (t.cuenta_destino === cuentaId) movs.push([t.fecha, Number(t.monto || 0)]); });
-  movs.sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+  // Mismo día: primero lo que entra.
+  movs.sort((a, b) => String(a[0]).slice(0, 10).localeCompare(String(b[0]).slice(0, 10)) || (b[1] - a[1]));
   let run = Number(cta.saldo_inicial || 0), min = run;
   movs.forEach(m => { run += m[1]; if (run < min) min = run; });
   if (min >= 0) return false;
@@ -14891,6 +14918,12 @@ function guardarCuenta() {
   });
   // Una tarjeta registrada a mano no tiene "saldo según el banco".
   if (tipo === 'tarjeta' && !obj.fintoc_acc) { delete obj.saldo_banco; delete obj.saldo_banco_at; }
+  // Saldo inicial escrito a mano: manda. Deja de ser un "mínimo estimado" y el
+  // piso de Mercado Pago (_mpEstimarPiso) ya no lo vuelve a subir.
+  if (existente && (Number(existente.saldo_inicial || 0) !== obj.saldo_inicial || (existente.saldo_inicial_mes || null) !== obj.saldo_inicial_mes)) {
+    obj.saldo_ajustado_manual = true;
+    delete obj.saldo_estimado; delete obj.saldo_estimado_at;
+  }
   // Tarjeta: se anota de qué día es lo que se debe (al crearla, al cambiar el
   // monto o al confirmarlo desde "Tu salud financiera").
   if (tipo === 'tarjeta') {
